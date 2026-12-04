@@ -953,6 +953,158 @@
       font-weight: 600;
       color: var(--petal-dark);
     }
+
+    /* Small puffy typing hint cloud above the editable floral text */
+    .typing-hint-cloud {
+      position: absolute;
+      bottom: calc(100% + 26px);
+      left: 50%;
+      z-index: 12;
+      background: transparent;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+      transform: translate(-50%, 0);
+      transition: opacity 0.28s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .cloud-bob {
+      position: relative;
+      display: block;
+      filter: drop-shadow(0 8px 18px rgba(31, 27, 36, 0.11)) drop-shadow(0 1px 3px rgba(31, 27, 36, 0.08));
+      animation: cloudBob 3.2s ease-in-out infinite;
+    }
+
+    .typing-hint-cloud:hover .cloud-bob {
+      filter: drop-shadow(0 10px 22px rgba(31, 27, 36, 0.15)) drop-shadow(0 2px 4px rgba(31, 27, 36, 0.1));
+    }
+
+    .typing-hint-cloud.is-dismissed,
+    body.ui-hidden .typing-hint-cloud {
+      opacity: 0;
+      transform: translate(-50%, -8px) scale(0.95);
+      pointer-events: none;
+    }
+
+    .typing-hint-cloud.is-dismissed .cloud-bob,
+    body.ui-hidden .typing-hint-cloud .cloud-bob {
+      animation: none;
+    }
+
+    .cloud-shape {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .cloud-puff {
+      position: absolute;
+      background: #ffffff;
+      border-radius: 50%;
+    }
+
+    .cloud-puff-1 {
+      width: 30px;
+      height: 30px;
+      top: -11px;
+      left: 16px;
+    }
+
+    .cloud-puff-2 {
+      width: 42px;
+      height: 42px;
+      top: -18px;
+      left: 42px;
+    }
+
+    .cloud-puff-3 {
+      width: 38px;
+      height: 38px;
+      top: -15px;
+      right: 44px;
+    }
+
+    .cloud-puff-4 {
+      width: 28px;
+      height: 28px;
+      top: -10px;
+      right: 16px;
+    }
+
+    .cloud-label {
+      position: relative;
+      z-index: 2;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 9px 17px;
+      border-radius: 999px;
+      background: #ffffff;
+      color: #2f2738;
+      font-family: 'Inter', sans-serif;
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .cloud-label svg {
+      color: var(--petal-dark);
+      flex-shrink: 0;
+    }
+
+    .cloud-trail {
+      position: absolute;
+      left: 50%;
+      background: #ffffff;
+      border-radius: 50%;
+      pointer-events: none;
+    }
+
+    .cloud-trail-1 {
+      width: 10px;
+      height: 10px;
+      bottom: -12px;
+      transform: translateX(-50%);
+    }
+
+    .cloud-trail-2 {
+      width: 6px;
+      height: 6px;
+      bottom: -21px;
+      transform: translateX(-50%);
+    }
+
+    @keyframes cloudBob {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(-4px); }
+    }
+
+    @media (max-width: 640px) {
+      .typing-hint-cloud {
+        bottom: calc(100% + 20px);
+      }
+      .cloud-label {
+        padding: 7px 14px;
+        font-size: 11.5px;
+      }
+      .cloud-puff-1 { width: 24px; height: 24px; top: -9px; left: 14px; }
+      .cloud-puff-2 { width: 34px; height: 34px; top: -14px; left: 34px; }
+      .cloud-puff-3 { width: 32px; height: 32px; top: -12px; right: 36px; }
+      .cloud-puff-4 { width: 22px; height: 22px; top: -8px; right: 14px; }
+    }
+
+    @media (min-width: 1680px) {
+      .typing-hint-cloud {
+        bottom: calc(100% + 34px);
+      }
+      .cloud-label {
+        padding: 11px 20px;
+        font-size: 14px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -971,6 +1123,25 @@
 
       <div class="editor-frame">
         <div class="editor-inner" id="editorInner">
+          <button type="button" class="typing-hint-cloud" id="typingHintCloud" aria-label="Hint: click or tap the text below to type your own words">
+            <span class="cloud-bob">
+              <span class="cloud-shape" aria-hidden="true">
+                <span class="cloud-puff cloud-puff-1"></span>
+                <span class="cloud-puff cloud-puff-2"></span>
+                <span class="cloud-puff cloud-puff-3"></span>
+                <span class="cloud-puff cloud-puff-4"></span>
+              </span>
+              <span class="cloud-label">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9"/>
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                </svg>
+                <span>Click or tap text to type</span>
+              </span>
+              <span class="cloud-trail cloud-trail-1" aria-hidden="true"></span>
+              <span class="cloud-trail cloud-trail-2" aria-hidden="true"></span>
+            </span>
+          </button>
           <div id="textMirror" aria-hidden="true"></div>
           <textarea
             id="textInput"
@@ -2936,6 +3107,28 @@
           }
         });
 
+        const hintCloud = document.getElementById('typingHintCloud');
+        const dismissHintCloud = () => {
+          if (hintCloud) hintCloud.classList.add('is-dismissed');
+        };
+        if (hintCloud) {
+          hintCloud.addEventListener('click', () => {
+            dismissHintCloud();
+            textInput.focus();
+            const len = textInput.value.length;
+            if (typeof textInput.setSelectionRange === 'function') {
+              textInput.setSelectionRange(len, len);
+            }
+          });
+        }
+
+        textInput.addEventListener('focus', dismissHintCloud);
+        textInput.addEventListener('blur', () => {
+          if (hintCloud && !textInput.value.trim()) {
+            hintCloud.classList.remove('is-dismissed');
+          }
+        });
+
         textInput.addEventListener('scroll', () => {
           generateFloralLayout(true);
           requestRender();
@@ -2943,6 +3136,7 @@
 
         let inputDebounce = null;
         textInput.addEventListener('input', () => {
+          dismissHintCloud();
           const isAdding = textInput.value.length >= lastTextLength;
           lastTextLength = textInput.value.length;
           syncTypographyStyles();
