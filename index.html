@@ -1283,6 +1283,10 @@
           <span>Floating golden pollen</span>
           <label class="switch active"><input type="checkbox" id="pollenAnim" checked></label>
         </div>
+        <div class="toggle-row">
+          <span>Garden butterflies</span>
+          <label class="switch active"><input type="checkbox" id="butterflyAnim" checked></label>
+        </div>
       </div>
 
       <div class="panel-section studio-credit">Made by Aswin with help of <strong>Hydrogen</strong></div>
@@ -1330,6 +1334,7 @@
         bloomOnType: true,
         swayAnim: true,
         pollenAnim: true,
+        butterflyAnim: true,
         seed: 4217
       };
 
@@ -1427,6 +1432,10 @@
       let typeGardenClusters = [];
       let typeGardenClusterMap = new Map();
       let typeGardenWithering = [];
+      let charAnimMap = new Map();
+      let butterflies = [];
+      let lastAnimTs = 0;
+      const pointer = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
       let savedPastelPalette = null;
       let savedTypeGardenPalette = null;
       let rafId = null;
@@ -2245,6 +2254,7 @@
             if (curTop !== null) {
               lines.push({
                 text: raw.slice(curLineStart, i),
+                startIndex: curLineStart,
                 x: curLeft - stageRect.left,
                 midY: (curTop + curBottom) / 2 - stageRect.top - scrollOffset,
                 width: Math.max(0, curRight - curLeft),
@@ -2269,31 +2279,10 @@
           const r = rects[0];
           if (r.width === 0 && r.height === 0) continue;
 
-          if (!/\s/.test(ch)) {
-            const x = r.left - stageRect.left;
-            const y = r.top - stageRect.top - scrollOffset;
-            chars.push({
-              ch,
-              index: i,
-              wordIndex: wordIdx,
-              charInWord,
-              isWordStart: !inWord,
-              isWordEnd: false,
-              key: `${wordIdx}:${charInWord}:${ch}`,
-              x,
-              y,
-              w: r.width,
-              h: r.height,
-              cx: x + r.width / 2,
-              cy: y + r.height / 2
-            });
-            inWord = true;
-            charInWord += 1;
-          }
-
           if (curTop !== null && Math.abs(r.top - curTop) > Math.max(6, state.fontSize * 0.25)) {
             lines.push({
               text: raw.slice(curLineStart, i).trimEnd(),
+              startIndex: curLineStart,
               x: curLeft - stageRect.left,
               midY: (curTop + curBottom) / 2 - stageRect.top - scrollOffset,
               width: Math.max(0, curRight - curLeft),
@@ -2310,20 +2299,49 @@
             curRight = Math.max(curRight, r.right);
             curBottom = Math.max(curBottom, r.bottom);
           }
+
+          if (!/\s/.test(ch)) {
+            const x = r.left - stageRect.left;
+            const y = r.top - stageRect.top - scrollOffset;
+            chars.push({
+              ch,
+              index: i,
+              lineIdx: lines.length,
+              wordIndex: wordIdx,
+              charInWord,
+              isWordStart: !inWord,
+              isWordEnd: false,
+              key: `${wordIdx}:${charInWord}:${ch}`,
+              x,
+              y,
+              w: r.width,
+              h: r.height,
+              cx: x + r.width / 2,
+              cy: y + r.height / 2
+            });
+            inWord = true;
+            charInWord += 1;
+          }
         }
 
         closeWord();
         if (curTop !== null && curLineStart < raw.length) {
           lines.push({
             text: raw.slice(curLineStart),
+            startIndex: curLineStart,
             x: curLeft - stageRect.left,
             midY: (curTop + curBottom) / 2 - stageRect.top - scrollOffset,
             width: Math.max(0, curRight - curLeft),
             height: curBottom - curTop
           });
         }
+        const mappedLines = lines.map(l => ({ ...l, fontSpec }));
+        for (const c of chars) {
+          const ln = mappedLines[c.lineIdx];
+          c.lineMidY = ln ? ln.midY : c.cy;
+        }
         measuredChars = chars;
-        return lines.map(l => ({ ...l, fontSpec }));
+        return mappedLines;
       }
 
       function sampleCubicBezierPoints(x0, y0, cx1, cy1, cx2, cy2, x1, y1, steps = 26) {
@@ -2383,12 +2401,51 @@
         const singleCharMode = measuredChars.length === 1;
         const clusters = [];
 
+        // Track per-word horizontal bounds so sweeping cross-letter arches stay cleanly inside each word
+        const wordBounds = new Map();
+        for (const c of measuredChars) {
+          let wb = wordBounds.get(c.wordIndex);
+          if (!wb) {
+            wb = { minX: c.x, maxX: c.x + c.w, minY: c.y, maxY: c.y + c.h };
+            wordBounds.set(c.wordIndex, wb);
+          } else {
+            wb.minX = Math.min(wb.minX, c.x);
+            wb.maxX = Math.max(wb.maxX, c.x + c.w);
+            wb.minY = Math.min(wb.minY, c.y);
+            wb.maxY = Math.max(wb.maxY, c.y + c.h);
+          }
+        }
+
+        // Update smooth per-character horizontal glide & pop-in states
+        const nextCharAnim = new Map();
+        for (const c of measuredChars) {
+          const prevAnim = charAnimMap.get(c.key);
+          if (preserveBloom && prevAnim) {
+            nextCharAnim.set(c.key, {
+              curX: prevAnim.curX,
+              targetX: c.x,
+              curY: prevAnim.curY,
+              targetY: c.lineMidY,
+              birthTime: prevAnim.birthTime
+            });
+          } else {
+            nextCharAnim.set(c.key, {
+              curX: c.x,
+              targetX: c.x,
+              curY: c.lineMidY,
+              targetY: c.lineMidY,
+              birthTime: animEnabled ? now : now - 1000
+            });
+          }
+        }
+        charAnimMap = nextCharAnim;
+
         for (let ci = 0; ci < measuredChars.length; ci++) {
           const chObj = measuredChars[ci];
           const prev = prevMap.get(chObj.key);
           const birthTime = (preserveBloom && prev)
             ? prev.birthTime
-            : (animEnabled ? now - Math.min(80, ci * 28) : now - 1000);
+            : (animEnabled ? now - Math.min(60, ci * 22) : now - 1000);
 
           const crand = mulberry32(
             ((chObj.wordIndex + 1) * 7919) ^
@@ -2424,12 +2481,14 @@
 
           const branches = [];
           const roses = [];
+          const wb = wordBounds.get(chObj.wordIndex) || { minX: chObj.x, maxX: chObj.x + chObj.w };
+          const wordSpanLeft = Math.max(fs * 0.28, (chObj.x - wb.minX) + fs * 0.24);
+          const wordSpanRight = Math.max(fs * 0.24, (wb.maxX - (chObj.x + chObj.w)) + fs * 0.22);
 
-          // Keep stems inside current word bounds ("space cuts")
-          const maxReachRight = chObj.isWordEnd ? fs * 0.24 : chObj.w * 0.72;
-          const maxReachLeft = chObj.isWordStart ? fs * 0.3 : chObj.w * 0.48;
+          // Clamp horizontal reaches strictly within word boundary so spaces cleanly separate words
+          const clampInWord = (tx) => Math.max(wb.minX - fs * 0.34, Math.min(wb.maxX + fs * 0.26, tx));
 
-          // 1. Primary sweeping upward stem (crosses in front or behind letter crest)
+          // 1. Primary sweeping S-curve vine across/upward (richer diagonal reach within the word)
           const startAnchor = pickAnchor(
             midPts.length ? midPts : lowerPts,
             chObj.x + chObj.w * 0.35,
@@ -2440,29 +2499,33 @@
             chObj.cx + (crand() - 0.5) * chObj.w * 0.4,
             chObj.y + chObj.h * 0.22
           );
-          const upX = crestAnchor.x + (crand() - 0.5) * fs * 0.22;
-          const upY = chObj.y + chObj.h * (0.04 + crand() * 0.14) - fs * (0.08 + crand() * 0.14);
+          const sweepDir = crand() < 0.5 ? 1 : -1;
+          const upX = clampInWord(crestAnchor.x + sweepDir * Math.min(fs * 0.62, sweepDir > 0 ? wordSpanRight * 0.72 : wordSpanLeft * 0.72));
+          const upY = chObj.y + chObj.h * (0.02 + crand() * 0.14) - fs * (0.10 + crand() * 0.18);
           const upPts = sampleCubicBezierPoints(
             startAnchor.x,
             startAnchor.y,
-            startAnchor.x + (crand() - 0.5) * fs * 0.32,
-            (startAnchor.y + upY) * 0.52,
-            crestAnchor.x + (crand() - 0.5) * fs * 0.28,
-            upY + fs * 0.14,
+            clampInWord(startAnchor.x - sweepDir * fs * 0.22),
+            (startAnchor.y + upY) * 0.54,
+            clampInWord((startAnchor.x + upX) * 0.5 + sweepDir * fs * 0.26),
+            upY + fs * 0.16,
             upX,
             upY,
-            26
+            28
           );
 
           const upLeaves = [];
-          if (crand() < 0.85) {
-            upLeaves.push({ u: 0.42 + crand() * 0.22, side: crand() < 0.5 ? 1 : -1, size: fs * (0.14 + crand() * 0.06) });
-          }
-          if (crand() < 0.72) {
-            upLeaves.push({ u: 0.68 + crand() * 0.16, side: crand() < 0.5 ? -1 : 1, size: fs * (0.12 + crand() * 0.06) });
-          }
+          [0.34, 0.56, 0.78].forEach((uPos, li) => {
+            if (crand() < (li < 2 ? 0.88 : 0.65)) {
+              upLeaves.push({
+                u: uPos + (crand() - 0.5) * 0.08,
+                side: li % 2 === 0 ? 1 : -1,
+                size: fs * (0.14 + crand() * 0.07)
+              });
+            }
+          });
           const wantCrestRose = singleCharMode || (crand() < (0.48 + densityFactor * 0.28));
-          const crestSize = fs * (0.44 + crand() * 0.22);
+          const crestSize = fs * (0.46 + crand() * 0.22);
           let upTendril = null;
           if (wantCrestRose && canPlaceRose(upX, upY, crestSize)) {
             rosePool.push({ x: upX, y: upY });
@@ -2476,52 +2539,50 @@
               phase: crand() * Math.PI * 2
             });
           } else {
-            upTendril = { turns: 1.6 + crand() * 0.9, radius: fs * (0.06 + crand() * 0.04), dir: crand() < 0.5 ? 1 : -1 };
+            upTendril = { turns: 1.6 + crand() * 0.9, radius: fs * (0.065 + crand() * 0.04), dir: crand() < 0.5 ? 1 : -1 };
           }
           branches.push({
             points: upPts,
             width: Math.max(2.0, fs * 0.028),
             depth: crand() < 0.55 ? 'front' : 'behind',
-            thorns: [0.24, 0.52, 0.78].filter(() => crand() < 0.8),
+            thorns: [0.22, 0.48, 0.74].filter(() => crand() < 0.8),
             leaves: upLeaves,
             tendril: upTendril,
             phase: crand() * Math.PI * 2
           });
 
-          // 2. Lower serif / left-or-baseline sweeping spray (guarantees lower leaves/rose feel)
-          if (singleCharMode || chObj.isWordStart || crand() < (0.58 + densityFactor * 0.28)) {
+          // 2. Lower serif / arching spray sweeping cleanly below or sideways within the word
+          if (singleCharMode || chObj.isWordStart || crand() < (0.62 + densityFactor * 0.28)) {
             const lowStart = pickAnchor(
               lowerPts.length ? lowerPts : midPts,
               chObj.x + chObj.w * 0.5,
               chObj.y + chObj.h * 0.76
             );
             const goLeft = singleCharMode || chObj.isWordStart || crand() < 0.52;
-            const spanX = goLeft ? -maxReachLeft * (0.65 + crand() * 0.35) : maxReachRight * (0.55 + crand() * 0.4);
-            const lowEndX = lowStart.x + spanX;
+            const spanDist = goLeft ? Math.min(fs * 0.56, wordSpanLeft * 0.8) : Math.min(fs * 0.56, wordSpanRight * 0.8);
+            const lowEndX = clampInWord(lowStart.x + (goLeft ? -spanDist : spanDist));
             const lowEndY = chObj.y + chObj.h * (0.76 + crand() * 0.28);
             const lowPts = sampleCubicBezierPoints(
               lowStart.x,
               lowStart.y,
-              lowStart.x + spanX * 0.35,
-              lowStart.y + fs * (crand() * 0.16),
-              lowEndX - spanX * 0.25,
+              clampInWord(lowStart.x + (goLeft ? -spanDist : spanDist) * 0.38),
+              lowStart.y + fs * (0.06 + crand() * 0.14),
+              clampInWord(lowEndX - (goLeft ? -spanDist : spanDist) * 0.22),
               lowEndY - fs * (0.04 + crand() * 0.12),
               lowEndX,
               lowEndY,
-              22
+              24
             );
             const lowLeaves = [
-              { u: 0.38, side: -1, size: fs * (0.14 + crand() * 0.05) },
-              { u: 0.62, side: 1, size: fs * (0.15 + crand() * 0.05) }
-            ];
-            if (singleCharMode || chObj.isWordStart) {
-              lowLeaves.push({ u: 0.84, side: -1, size: fs * 0.13 });
-            }
+              { u: 0.34, side: -1, size: fs * (0.14 + crand() * 0.06) },
+              { u: 0.58, side: 1, size: fs * (0.15 + crand() * 0.06) },
+              { u: 0.82, side: -1, size: fs * (0.13 + crand() * 0.05) }
+            ].filter((_, idx) => singleCharMode || chObj.isWordStart || idx < 2 || crand() < 0.65);
 
             const lowerRoseAnchorIdx = Math.floor(lowPts.length * 0.55);
             const lrp = lowPts[lowerRoseAnchorIdx] || { x: lowEndX, y: lowEndY };
             const lowRoseSize = fs * (0.28 + crand() * 0.16);
-            if ((singleCharMode || crand() < (0.34 + densityFactor * 0.2)) && canPlaceRose(lrp.x, lrp.y, lowRoseSize)) {
+            if ((singleCharMode || crand() < (0.36 + densityFactor * 0.2)) && canPlaceRose(lrp.x, lrp.y, lowRoseSize)) {
               rosePool.push({ x: lrp.x, y: lrp.y });
               roses.push({
                 x: lrp.x,
@@ -2538,9 +2599,9 @@
               points: lowPts,
               width: Math.max(1.8, fs * 0.024),
               depth: crand() < 0.52 ? 'front' : 'behind',
-              thorns: [0.3, 0.7].filter(() => crand() < 0.75),
+              thorns: [0.28, 0.68].filter(() => crand() < 0.78),
               leaves: lowLeaves,
-              tendril: { turns: 1.7, radius: fs * 0.055, dir: goLeft ? -1 : 1 },
+              tendril: { turns: 1.75, radius: fs * 0.058, dir: goLeft ? -1 : 1 },
               phase: crand() * Math.PI * 2
             });
           }
@@ -2551,32 +2612,34 @@
               x: chObj.x + chObj.w * 0.78,
               y: chObj.y + chObj.h * (0.56 + crand() * 0.14)
             };
-            const endX = chObj.x + chObj.w + fs * (0.14 + crand() * 0.1);
-            const endY = rightStart.y - fs * (0.04 + crand() * 0.1);
+            const endX = chObj.x + chObj.w + fs * (0.18 + crand() * 0.12);
+            const endY = rightStart.y - fs * (0.04 + crand() * 0.12);
             const cutPts = sampleCubicBezierPoints(
               rightStart.x,
               rightStart.y,
-              rightStart.x + fs * 0.1,
+              rightStart.x + fs * 0.12,
               rightStart.y + fs * 0.12,
               endX - fs * 0.06,
               endY + fs * 0.08,
               endX,
               endY,
-              18
+              20
             );
             branches.push({
               points: cutPts,
-              width: Math.max(1.5, fs * 0.019),
+              width: Math.max(1.6, fs * 0.02),
               depth: 'behind',
-              thorns: [0.48],
-              leaves: crand() < 0.6 ? [{ u: 0.58, side: -1, size: fs * 0.12 }] : [],
-              tendril: { turns: 2.0, radius: fs * 0.06, dir: -1 },
+              thorns: [0.46],
+              leaves: crand() < 0.7 ? [{ u: 0.54, side: -1, size: fs * 0.13 }] : [],
+              tendril: { turns: 2.0, radius: fs * 0.062, dir: -1 },
               phase: crand() * Math.PI * 2
             });
           }
 
           const cluster = {
             key: chObj.key,
+            anchorX: chObj.x,
+            anchorY: chObj.lineMidY,
             birthTime,
             duration: 620,
             branches,
@@ -2985,12 +3048,313 @@
           : `${glyphNodes.length} seamless blooms`;
       }
 
+      // ------------ Interactive Spring Physics & Garden Butterflies ------------
+      function stepFlowerSpring(owner, bx, by, weight = 1, isExport = false) {
+        let sp = owner._spring;
+        if (!sp) {
+          sp = { ox: 0, oy: 0, vx: 0, vy: 0, rot: 0, rvel: 0, boost: 0 };
+          owner._spring = sp;
+        }
+        if (isExport) return { ox: 0, oy: 0, rot: 0, boost: 0, active: false };
+
+        const reactR = Math.max(125, state.fontSize * 1.22);
+        if (pointer.active) {
+          const dx = bx - pointer.x;
+          const dy = by - pointer.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < reactR && dist > 0.5) {
+            const falloff = Math.pow(1 - dist / reactR, 1.45);
+            const inv = 1 / dist;
+            sp.vx += (dx * inv * 2.4 + pointer.vx * 0.25) * falloff * weight;
+            sp.vy += (dy * inv * 2.4 + pointer.vy * 0.25) * falloff * weight;
+            sp.rvel += (dx * inv * 0.036 + pointer.vx * 0.0045) * falloff * weight;
+            sp.boost = Math.max(sp.boost, falloff * 0.11);
+          }
+        }
+
+        // Elastic Hooke return spring + soft air damping
+        sp.vx = (sp.vx - sp.ox * 0.115) * 0.81;
+        sp.vy = (sp.vy - sp.oy * 0.115) * 0.81;
+        sp.ox += sp.vx;
+        sp.oy += sp.vy;
+        sp.rvel = (sp.rvel - sp.rot * 0.12) * 0.82;
+        sp.rot += sp.rvel;
+        sp.boost *= 0.90;
+
+        // Clamp max excursion so petals never detach off glyphs on rapid swipes
+        const maxPush = Math.max(22, state.fontSize * 0.28);
+        const mag = Math.hypot(sp.ox, sp.oy);
+        if (mag > maxPush) {
+          const k = maxPush / mag;
+          sp.ox *= k;
+          sp.oy *= k;
+        }
+
+        const active =
+          Math.abs(sp.ox) > 0.06 ||
+          Math.abs(sp.oy) > 0.06 ||
+          Math.abs(sp.vx) > 0.06 ||
+          Math.abs(sp.vy) > 0.06 ||
+          sp.boost > 0.004;
+        return { ox: sp.ox, oy: sp.oy, rot: sp.rot, boost: sp.boost, active };
+      }
+
+      function pickButterflyTarget(w, h, seedIdx) {
+        if (glyphNodes.length) {
+          const idx = Math.floor(Math.random() * glyphNodes.length);
+          const f = glyphNodes[idx];
+          const fx = f.baseX !== undefined ? f.baseX : f.x;
+          const fy = f.baseY !== undefined ? f.baseY : f.y;
+          if (Number.isFinite(fx) && Number.isFinite(fy)) {
+            return { x: fx + (Math.random() - 0.5) * 24, y: fy - (f.size || 40) * 0.18 };
+          }
+        }
+        return {
+          x: w * (0.28 + ((seedIdx * 0.23) % 0.44)),
+          y: h * (0.35 + ((seedIdx * 0.17) % 0.3))
+        };
+      }
+
+      function drawButterfly(targetCtx, bf, isExport) {
+        const isDarkBg = getLuminance(state.bgColor) < 0.45;
+        const wingFill = isDarkBg
+          ? '#fffaf3'
+          : mixColor(state.petalColor, '#ffffff', 0.72);
+        const wingAccent = state.textMode === 'typegarden'
+          ? state.petalColor
+          : blendHex(state.petalColor, state.petalDark, 0.35);
+        const inkLine = isDarkBg ? rgba(state.petalDark, 0.55) : rgba('#2d1e29', 0.65);
+
+        const flap = isExport ? 0.85 : (0.24 + 0.76 * Math.abs(Math.sin(bf.flapPhase)));
+        const span = bf.size;
+
+        targetCtx.save();
+        targetCtx.translate(bf.x, bf.y);
+        targetCtx.rotate(bf.angle + Math.PI * 0.5);
+
+        // Soft ambient shadow slightly below flying butterfly on bright backdrops
+        if (!isDarkBg) {
+          targetCtx.fillStyle = 'rgba(20, 12, 18, 0.08)';
+          targetCtx.beginPath();
+          targetCtx.ellipse(2, 4, span * 0.45 * flap, span * 0.28, 0, 0, Math.PI * 2);
+          targetCtx.fill();
+        }
+
+        // Twin symmetric forewings & hindwings foreshortened smoothly horizontally
+        for (const side of [-1, 1]) {
+          targetCtx.save();
+          targetCtx.scale(side * flap, 1);
+
+          // Upper forewing
+          targetCtx.fillStyle = wingFill;
+          targetCtx.strokeStyle = inkLine;
+          targetCtx.lineWidth = Math.max(0.85, span * 0.055);
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, -span * 0.06);
+          targetCtx.bezierCurveTo(span * 0.45, -span * 0.62, span * 1.05, -span * 0.44, span * 0.92, -span * 0.02);
+          targetCtx.bezierCurveTo(span * 0.82, span * 0.18, span * 0.36, span * 0.14, 0, span * 0.08);
+          targetCtx.closePath();
+          targetCtx.fill();
+          targetCtx.stroke();
+
+          // Lower hindwing
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, span * 0.05);
+          targetCtx.bezierCurveTo(span * 0.48, span * 0.08, span * 0.76, span * 0.36, span * 0.54, span * 0.56);
+          targetCtx.bezierCurveTo(span * 0.34, span * 0.72, span * 0.08, span * 0.46, 0, span * 0.22);
+          targetCtx.closePath();
+          targetCtx.fill();
+          targetCtx.stroke();
+
+          // Delicate petal-tinted upper wing spot accent
+          targetCtx.fillStyle = rgba(wingAccent, isDarkBg ? 0.52 : 0.48);
+          targetCtx.beginPath();
+          targetCtx.ellipse(span * 0.56, -span * 0.22, span * 0.14, span * 0.09, -0.35, 0, Math.PI * 2);
+          targetCtx.fill();
+          targetCtx.restore();
+        }
+
+        // Slender butterfly body & twin curved antennae
+        targetCtx.strokeStyle = isDarkBg ? '#f7eae2' : '#2a1d26';
+        targetCtx.fillStyle = isDarkBg ? '#f7eae2' : '#2a1d26';
+        targetCtx.lineWidth = Math.max(1.1, span * 0.085);
+        targetCtx.lineCap = 'round';
+        targetCtx.beginPath();
+        targetCtx.ellipse(0, span * 0.06, Math.max(1.1, span * 0.06), span * 0.28, 0, 0, Math.PI * 2);
+        targetCtx.fill();
+
+        targetCtx.lineWidth = Math.max(0.75, span * 0.045);
+        for (const side of [-1, 1]) {
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, -span * 0.18);
+          targetCtx.quadraticCurveTo(side * span * 0.14, -span * 0.36, side * span * 0.22, -span * 0.42);
+          targetCtx.stroke();
+        }
+
+        targetCtx.restore();
+      }
+
+      function stepAndDrawButterflies(targetCtx, w, h, dt, t, isExport) {
+        if (!state.butterflyAnim || w <= 0 || h <= 0) return false;
+        const wantCount = w < 540 ? 1 : w < 1280 ? 2 : 3;
+
+        while (butterflies.length < wantCount) {
+          const idx = butterflies.length;
+          const anchor = pickButterflyTarget(w, h, idx);
+          butterflies.push({
+            x: anchor.x + (idx === 0 ? -95 : idx === 1 ? 110 : 0),
+            y: anchor.y - 55 - idx * 24,
+            vx: (idx % 2 === 0 ? 1 : -1) * 42,
+            vy: -14,
+            angle: -0.4,
+            flapPhase: idx * 2.1,
+            flapSpeed: 15.5,
+            size: Math.max(13, Math.min(21, state.fontSize * 0.165)),
+            targetX: anchor.x,
+            targetY: anchor.y,
+            mode: 'flying',
+            timer: 2.2 + idx * 0.9,
+            scaredTimer: 0,
+            seedIdx: idx
+          });
+        }
+        if (butterflies.length > wantCount) butterflies.length = wantCount;
+
+        for (const bf of butterflies) {
+          bf.size = Math.max(13, Math.min(21, state.fontSize * 0.165));
+          if (!isExport) {
+            // React playfully if mouse cursor sweeps nearby
+            if (pointer.active) {
+              const mdx = bf.x - pointer.x;
+              const mdy = bf.y - pointer.y;
+              const mDist = Math.hypot(mdx, mdy);
+              if (mDist < 135 && mDist > 0.5) {
+                const kick = (1 - mDist / 135) * 260;
+                bf.vx += (mdx / mDist) * kick * dt;
+                bf.vy += ((mdy / mDist) * kick - 55) * dt;
+                bf.mode = 'flying';
+                bf.scaredTimer = 0.7;
+                if (bf.timer > 0.6) {
+                  const next = pickButterflyTarget(w, h, bf.seedIdx);
+                  bf.targetX = next.x;
+                  bf.targetY = next.y;
+                  bf.timer = 0.25;
+                }
+              }
+            }
+
+            if (bf.scaredTimer > 0) bf.scaredTimer = Math.max(0, bf.scaredTimer - dt);
+            bf.timer -= dt;
+
+            if (bf.mode === 'perched') {
+              bf.flapSpeed = 3.8;
+              bf.flapPhase += bf.flapSpeed * dt;
+              bf.vx *= 0.84;
+              bf.vy *= 0.84;
+              bf.x += bf.vx * dt;
+              bf.y += bf.vy * dt + Math.sin(t * 2.4 + bf.seedIdx) * 0.12;
+              if (bf.timer <= 0) {
+                bf.mode = 'flying';
+                bf.timer = 2.6 + Math.random() * 2.2;
+                const next = pickButterflyTarget(w, h, bf.seedIdx);
+                bf.targetX = next.x;
+                bf.targetY = next.y;
+                bf.vy -= 26;
+              }
+            } else {
+              const dx = bf.targetX - bf.x;
+              const dy = bf.targetY - bf.y;
+              const dist = Math.hypot(dx, dy);
+              const flutter = Math.sin(t * 3.8 + bf.seedIdx * 3.1);
+
+              if (dist < 14 && bf.scaredTimer <= 0.05) {
+                bf.mode = 'perched';
+                bf.timer = 1.6 + Math.random() * 1.6;
+              } else {
+                const desiredSpeed = bf.scaredTimer > 0 ? 155 : Math.min(115, 42 + dist * 0.55);
+                const tx = (dx / Math.max(1, dist)) * desiredSpeed - (dy / Math.max(1, dist)) * flutter * 24;
+                const ty = (dy / Math.max(1, dist)) * desiredSpeed + (dx / Math.max(1, dist)) * flutter * 24;
+                bf.vx += (tx - bf.vx) * Math.min(1, dt * 3.4);
+                bf.vy += (ty - bf.vy) * Math.min(1, dt * 3.4);
+                bf.x += bf.vx * dt;
+                bf.y += bf.vy * dt;
+
+                // Soft margin bounce inside stage bounds
+                const pad = 42;
+                if (bf.x < pad) bf.vx = Math.abs(bf.vx) + 18;
+                if (bf.x > w - pad) bf.vx = -Math.abs(bf.vx) - 18;
+                if (bf.y < pad) bf.vy = Math.abs(bf.vy) + 18;
+                if (bf.y > h - pad) bf.vy = -Math.abs(bf.vy) - 18;
+
+                if (bf.timer <= 0) {
+                  bf.timer = 2.4 + Math.random() * 2.2;
+                  const next = pickButterflyTarget(w, h, bf.seedIdx);
+                  bf.targetX = next.x;
+                  bf.targetY = next.y;
+                }
+              }
+
+              const spd = Math.hypot(bf.vx, bf.vy);
+              bf.flapSpeed = bf.scaredTimer > 0 ? 25 : 14 + Math.min(8, spd * 0.06);
+              bf.flapPhase += bf.flapSpeed * dt;
+              if (spd > 6) {
+                const targetAng = Math.atan2(bf.vy, bf.vx);
+                let diff = targetAng - bf.angle;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                bf.angle += diff * Math.min(1, dt * 8);
+              }
+            }
+          }
+
+          drawButterfly(targetCtx, bf, isExport);
+        }
+
+        return true;
+      }
+
       // ------------ Render Pipeline ------------
-      function drawTextLayer(targetCtx) {
+      function drawTextLayer(targetCtx, nowMs = performance.now(), isExport = false) {
         if (!wrappedLines.length) return;
         targetCtx.save();
         targetCtx.textBaseline = 'middle';
         targetCtx.textAlign = 'left';
+
+        // In Type Garden mode, smoothly glide shifting characters horizontally and pop-in new glyphs
+        let useCharGlide = false;
+        if (!isExport && state.textMode === 'typegarden' && measuredChars.length) {
+          for (const ch of measuredChars) {
+            const anim = charAnimMap.get(ch.key);
+            if (!anim) continue;
+            if (Math.abs(anim.curX - anim.targetX) >= 0.35 || (nowMs - anim.birthTime) < 200) {
+              useCharGlide = true;
+              break;
+            }
+          }
+        }
+
+        if (useCharGlide) {
+          targetCtx.font = wrappedLines[0].fontSpec;
+          targetCtx.fillStyle = state.textColor;
+          for (const ch of measuredChars) {
+            const anim = charAnimMap.get(ch.key);
+            const drawX = anim ? anim.curX : ch.x;
+            const age = anim ? (nowMs - anim.birthTime) : 500;
+            const popP = Math.min(1, Math.max(0.01, age / 180));
+            const easePop = 1 - Math.pow(1 - popP, 3);
+            const scale = 0.84 + 0.16 * easePop;
+            targetCtx.save();
+            targetCtx.globalAlpha = easePop;
+            const cx = drawX + ch.w * 0.5;
+            const cy = ch.lineMidY;
+            targetCtx.translate(cx, cy);
+            targetCtx.scale(scale, scale);
+            targetCtx.fillText(ch.ch, -ch.w * 0.5, 0);
+            targetCtx.restore();
+          }
+          targetCtx.restore();
+          return;
+        }
 
         for (const line of wrappedLines) {
           if (!line.text.trim()) continue;
@@ -3120,10 +3484,23 @@
         targetCtx.restore();
       }
 
-      function renderTypeGardenScene(targetCtx, w, h, nowMs, t, isExport) {
+      function renderTypeGardenScene(targetCtx, w, h, nowMs, t, dt, isExport) {
         const stemColor = state.veinColor;
         const roseLineColor = getLuminance(state.petalColor) > 0.78 ? state.petalDark : '#fff4f0';
         let needsMoreFrames = false;
+
+        // Smooth horizontal glide interpolation per typed letter
+        if (!isExport) {
+          for (const anim of charAnimMap.values()) {
+            const dx = anim.targetX - anim.curX;
+            if (Math.abs(dx) >= 0.25) {
+              anim.curX += dx * 0.3;
+              needsMoreFrames = true;
+            } else {
+              anim.curX = anim.targetX;
+            }
+          }
+        }
 
         // Purge completed wither animations cleanly
         if (!isExport && typeGardenWithering.length) {
@@ -3132,7 +3509,7 @@
 
         const easeOut = u => 1 - Math.pow(1 - Math.max(0, Math.min(1, u)), 3);
 
-        const drawClusterBranches = (cluster, progress, depthFilter) => {
+        const drawClusterBranches = (cluster, progress, depthFilter, glideDx) => {
           if (!state.showVines || progress <= 0.01) return;
           for (const br of cluster.branches) {
             if (br.depth !== depthFilter) continue;
@@ -3147,10 +3524,16 @@
 
             const sway = state.swayAnim && !isExport ? Math.sin(t * 1.1 + br.phase) * 2.2 : 0;
             const swayY = state.swayAnim && !isExport ? Math.cos(t * 0.9 + br.phase) * 1.4 : 0;
+            const tipRef = pts[pts.length - 1];
+            const spring = stepFlowerSpring(br, tipRef.x + glideDx, tipRef.y, 1.05, isExport);
+            if (spring.active) needsMoreFrames = true;
 
             const swayPt = (idx, pt) => {
               const weight = idx / (pts.length - 1);
-              return { x: pt.x + sway * weight, y: pt.y + swayY * weight };
+              return {
+                x: pt.x + glideDx + (sway + spring.ox) * weight,
+                y: pt.y + (swayY + spring.oy) * weight
+              };
             };
 
             targetCtx.save();
@@ -3260,25 +3643,28 @@
           }
         };
 
-        const drawClusterRoses = (cluster, progress, depthFilter) => {
+        const drawClusterRoses = (cluster, progress, depthFilter, glideDx) => {
           if (progress <= 0.32) return;
           const rProg = Math.max(0, Math.min(1, (progress - 0.32) / 0.68));
           const popScale = rProg < 1 ? easeOut(rProg) * (1 + Math.sin(rProg * Math.PI) * 0.1) : 1;
           for (const rose of cluster.roses) {
             if (rose.depth !== depthFilter) continue;
+            const rx = rose.x + glideDx;
+            const spring = stepFlowerSpring(rose, rx, rose.y, 1.0, isExport);
+            if (spring.active) needsMoreFrames = true;
             const pulse = state.swayAnim && !isExport ? (1 + Math.sin(t * 1.2 + rose.phase) * 0.028) : 1;
-            const dx = state.swayAnim && !isExport ? Math.sin(t * 1.05 + rose.phase) * 2.1 : 0;
-            const dy = state.swayAnim && !isExport ? Math.cos(t * 0.85 + rose.phase) * 1.5 : 0;
+            const dx = (state.swayAnim && !isExport ? Math.sin(t * 1.05 + rose.phase) * 2.1 : 0) + spring.ox;
+            const dy = (state.swayAnim && !isExport ? Math.cos(t * 0.85 + rose.phase) * 1.5 : 0) + spring.oy;
             drawTypeGardenRose(
               targetCtx,
-              rose.x + dx,
+              rx + dx,
               rose.y + dy,
               rose.size,
-              rose.rot,
+              rose.rot + spring.rot,
               state.petalColor,
               roseLineColor,
               rose.seed,
-              popScale * pulse
+              popScale * pulse * (1 + spring.boost)
             );
           }
         };
@@ -3287,33 +3673,39 @@
         for (const c of typeGardenClusters) {
           const rawP = isExport ? 1 : Math.min(1, Math.max(0, (nowMs - c.birthTime) / c.duration));
           if (!isExport && rawP < 1) needsMoreFrames = true;
-          renderQueue.push({ cluster: c, progress: easeOut(rawP) });
+          const anim = charAnimMap.get(c.key);
+          const glideDx = (!isExport && anim && c.anchorX !== undefined) ? (anim.curX - c.anchorX) : 0;
+          renderQueue.push({ cluster: c, progress: easeOut(rawP), glideDx });
         }
         if (!isExport) {
           for (const wc of typeGardenWithering) {
             const wP = 1 - Math.min(1, Math.max(0, (nowMs - wc.witherStart) / wc.witherDuration));
             if (wP > 0.01) {
               needsMoreFrames = true;
-              renderQueue.push({ cluster: wc, progress: wP });
+              renderQueue.push({ cluster: wc, progress: wP, glideDx: 0 });
             }
           }
         }
 
         // Depth 1: Behind-text stems, cutout leaves, tendrils, and back roses
-        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'behind');
-        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'behind');
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'behind', item.glideDx);
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'behind', item.glideDx);
 
         // Depth 2: Upright high-contrast graphic typography
-        drawTextLayer(targetCtx);
+        drawTextLayer(targetCtx, nowMs, isExport);
 
         // Depth 3: Front over-text stems, thorns, leaves, tendrils, and hero roses
-        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'front');
-        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'front');
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'front', item.glideDx);
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'front', item.glideDx);
+
+        if (stepAndDrawButterflies(targetCtx, w, h, dt, t, isExport)) {
+          needsMoreFrames = true;
+        }
 
         return needsMoreFrames;
       }
 
-      function renderScene(targetCtx, w, h, t, isExport = false) {
+      function renderScene(targetCtx, w, h, t, isExport = false, dt = 0.016) {
         if (isExport) {
           targetCtx.fillStyle = state.bgColor;
           targetCtx.fillRect(0, 0, w, h);
@@ -3324,8 +3716,10 @@
         if (!spriteBank) rebuildSpriteBank();
 
         if (state.textMode === 'typegarden') {
-          return renderTypeGardenScene(targetCtx, w, h, performance.now(), t, isExport);
+          return renderTypeGardenScene(targetCtx, w, h, performance.now(), t, dt, isExport);
         }
+
+        let needsMoreFrames = false;
 
         const drawStemsLayer = (depthFilter) => {
           if (!state.showVines || !stems.length) return;
@@ -3333,12 +3727,14 @@
           targetCtx.lineCap = 'round';
           for (const s of stems) {
             if (depthFilter && s.depth !== depthFilter) continue;
+            const spring = stepFlowerSpring(s, s.cx, s.cy, 0.7, isExport);
+            if (spring.active) needsMoreFrames = true;
             const sway = state.swayAnim && !isExport ? Math.sin(t * 0.8 + s.phase) * 1.6 : 0;
             targetCtx.strokeStyle = rgba(state.veinColor, s.depth === 'front' ? 0.78 : 0.65);
             targetCtx.lineWidth = s.width;
             targetCtx.beginPath();
             targetCtx.moveTo(s.x1, s.y1);
-            targetCtx.quadraticCurveTo(s.cx + sway, s.cy + sway * 0.5, s.x2, s.y2);
+            targetCtx.quadraticCurveTo(s.cx + sway + spring.ox, s.cy + sway * 0.5 + spring.oy, s.x2, s.y2);
             targetCtx.stroke();
           }
           targetCtx.restore();
@@ -3348,17 +3744,18 @@
           if (!state.showVines || !leafPlacements.length) return;
           for (const lf of leafPlacements) {
             if (depthFilter && lf.depth !== depthFilter) continue;
+            const spring = stepFlowerSpring(lf, lf.baseX, lf.baseY, 0.85, isExport);
+            if (spring.active) needsMoreFrames = true;
             const sprite = spriteBank.leaves[lf.variant];
             const sway = state.swayAnim && !isExport ? Math.sin(t * 1.1 + lf.swayPhase) * 0.08 : 0;
             targetCtx.save();
-            targetCtx.translate(lf.baseX, lf.baseY);
-            targetCtx.rotate(lf.angle + sway);
+            targetCtx.translate(lf.baseX + spring.ox, lf.baseY + spring.oy);
+            targetCtx.rotate(lf.angle + sway + spring.rot);
             targetCtx.drawImage(sprite, -lf.size / 2, -lf.size / 2, lf.size, lf.size);
             targetCtx.restore();
           }
         };
 
-        let needsMoreFrames = false;
         const drawBloomBatch = (predicate, castShadow = false) => {
           for (const f of glyphNodes) {
             if (!predicate(f)) continue;
@@ -3371,17 +3768,20 @@
             const progress = isExport ? 1 : f.bloom;
             if (progress < 0.02) continue;
 
+            const spring = stepFlowerSpring(f, f.baseX, f.baseY, f.depth === 'front' ? 1.05 : 0.75, isExport);
+            if (spring.active) needsMoreFrames = true;
+
             const popScale = progress < 1
               ? (1 + Math.sin(progress * Math.PI) * 0.14) * progress
               : 1;
             const breathe = state.swayAnim && !isExport
               ? 1 + Math.sin(t * 1.2 + f.swayPhase) * 0.025
               : 1;
-            const drawSize = f.size * popScale * breathe;
+            const drawSize = f.size * popScale * breathe * (1 + spring.boost);
 
-            const sx = f.baseX + (state.swayAnim && !isExport ? Math.sin(t * 0.85 + f.swayPhase) * f.swayAmp : 0);
-            const sy = f.baseY + (state.swayAnim && !isExport ? Math.cos(t * 0.7 + f.swayPhase) * f.swayAmp * 0.65 : 0);
-            const rot = f.rotation + (state.swayAnim && !isExport ? Math.sin(t * 0.95 + f.swayPhase) * 0.06 : 0);
+            const sx = f.baseX + (state.swayAnim && !isExport ? Math.sin(t * 0.85 + f.swayPhase) * f.swayAmp : 0) + spring.ox;
+            const sy = f.baseY + (state.swayAnim && !isExport ? Math.cos(t * 0.7 + f.swayPhase) * f.swayAmp * 0.65 : 0) + spring.oy;
+            const rot = f.rotation + (state.swayAnim && !isExport ? Math.sin(t * 0.95 + f.swayPhase) * 0.06 : 0) + spring.rot;
 
             let sprite;
             if (f.kind === 'rose') sprite = spriteBank.roses[f.variant];
@@ -3410,7 +3810,7 @@
           drawBloomBatch(f => f.depth === 'behind', false);
 
           // 2. Crisp readable typography in the middle depth plane
-          drawTextLayer(targetCtx);
+          drawTextLayer(targetCtx, performance.now(), isExport);
 
           // 3. Delicate front vine sprigs, big top-of-letter crowns, and small accent blooms in front
           drawStemsLayer('front');
@@ -3420,7 +3820,7 @@
           // Full Bloom tapestry mode
           drawStemsLayer(null);
           drawLeavesLayer(null);
-          drawTextLayer(targetCtx);
+          drawTextLayer(targetCtx, performance.now(), isExport);
           drawBloomBatch(() => true, false);
         }
 
@@ -3439,17 +3839,27 @@
           targetCtx.restore();
         }
 
+        // 5. Graceful live garden butterflies visiting blooms
+        if (stepAndDrawButterflies(targetCtx, w, h, dt, t, isExport)) {
+          needsMoreFrames = true;
+        }
+
         return needsMoreFrames;
       }
 
       function tick(ts) {
+        const dt = lastAnimTs ? Math.min(0.05, Math.max(0.004, (ts - lastAnimTs) * 0.001)) : 0.016;
+        lastAnimTs = ts;
         const t = ts * 0.001;
-        const stillPopping = renderScene(ctx, stageW, stageH, t, false);
-        const animateContinuously = state.swayAnim || state.pollenAnim;
-        if (stillPopping || animateContinuously) {
+        const stillAnimating = renderScene(ctx, stageW, stageH, t, false, dt);
+        pointer.vx *= 0.84;
+        pointer.vy *= 0.84;
+        const animateContinuously = state.swayAnim || state.pollenAnim || state.butterflyAnim;
+        if (stillAnimating || animateContinuously) {
           rafId = requestAnimationFrame(tick);
         } else {
           rafId = null;
+          lastAnimTs = 0;
         }
       }
 
@@ -3504,6 +3914,7 @@
         setCheck('bloomOnType', state.bloomOnType);
         setCheck('swayAnim', state.swayAnim);
         setCheck('pollenAnim', state.pollenAnim);
+        setCheck('butterflyAnim', state.butterflyAnim);
 
         document.querySelectorAll('.mode-btn').forEach(btn => {
           btn.classList.toggle('active', btn.dataset.textMode === state.textMode);
@@ -3755,8 +4166,9 @@
           });
         });
 
-        ['showVines', 'bloomOnType', 'swayAnim', 'pollenAnim'].forEach(id => {
+        ['showVines', 'bloomOnType', 'swayAnim', 'pollenAnim', 'butterflyAnim'].forEach(id => {
           const el = document.getElementById(id);
+          if (!el) return;
           el.addEventListener('change', () => {
             state[id] = el.checked;
             el.closest('.switch')?.classList.toggle('active', el.checked);
@@ -3826,22 +4238,45 @@
           }
         });
 
+        const updatePointer = (clientX, clientY) => {
+          const rect = stageEl.getBoundingClientRect();
+          const nx = clientX - rect.left;
+          const ny = clientY - rect.top;
+          if (pointer.active) {
+            pointer.vx = Math.max(-28, Math.min(28, nx - pointer.x));
+            pointer.vy = Math.max(-28, Math.min(28, ny - pointer.y));
+          }
+          pointer.x = nx;
+          pointer.y = ny;
+          pointer.active = nx >= 0 && ny >= 0 && nx <= rect.width && ny <= rect.height;
+          if (pointer.active) requestRender();
+        };
+
+        window.addEventListener('pointermove', e => updatePointer(e.clientX, e.clientY), { passive: true });
+        window.addEventListener('pointerdown', e => updatePointer(e.clientX, e.clientY), { passive: true });
+        window.addEventListener('pointerleave', () => {
+          pointer.active = false;
+        });
+
         textInput.addEventListener('scroll', () => {
           generateFloralLayout(true);
           requestRender();
         });
 
-        let inputDebounce = null;
+        let typeFrameQueued = false;
         textInput.addEventListener('input', () => {
           dismissHintCloud();
           const isAdding = textInput.value.length >= lastTextLength;
           lastTextLength = textInput.value.length;
           syncTypographyStyles();
-          clearTimeout(inputDebounce);
-          inputDebounce = setTimeout(() => {
-            generateFloralLayout(state.textMode === 'typegarden' ? true : isAdding);
-            requestRender();
-          }, 45);
+          if (!typeFrameQueued) {
+            typeFrameQueued = true;
+            requestAnimationFrame(() => {
+              typeFrameQueued = false;
+              generateFloralLayout(state.textMode === 'typegarden' ? true : isAdding);
+              requestRender();
+            });
+          }
         });
       }
 
