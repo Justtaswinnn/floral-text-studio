@@ -146,6 +146,10 @@
       max-height: calc(100vh - 140px);
     }
 
+    #textInput.tg-caret-hidden {
+      caret-color: transparent;
+    }
+
     #textInput::-webkit-scrollbar {
       display: none;
     }
@@ -1433,6 +1437,18 @@
       let typeGardenClusterMap = new Map();
       let typeGardenWithering = [];
       let charAnimMap = new Map();
+      const glyphProfileCache = new Map();
+      const profileCanvas = document.createElement('canvas');
+      profileCanvas.width = 96;
+      profileCanvas.height = 96;
+      const profileCtx = profileCanvas.getContext('2d', { willReadFrequently: true });
+      let tgTargetZoom = 1;
+      let tgCurZoom = 1;
+      let tgOriginX = 0;
+      let tgOriginY = 0;
+      let tgCaretPos = { x: 0, y: 0, h: 120 };
+      let tgLastBuildSig = '';
+      let tgLastEditMs = 0;
       let butterflies = [];
       let lastAnimTs = 0;
       const pointer = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
@@ -2202,6 +2218,13 @@
         const isTypeGarden = state.textMode === 'typegarden';
         const fontStyle = isTypeGarden ? 'normal' : 'italic';
         const fontSpec = `${fontStyle} 700 ${state.fontSize}px ${state.fontFamily}`;
+        textInput.classList.toggle('tg-caret-hidden', isTypeGarden);
+        if (isTypeGarden) {
+          textInput.style.fontFamily = state.fontFamily;
+          textInput.style.fontSize = `${state.fontSize}px`;
+          textInput.style.fontStyle = fontStyle;
+          return fontSpec;
+        }
         [textInput, textMirror].forEach(el => {
           el.style.fontFamily = state.fontFamily;
           el.style.fontSize = `${state.fontSize}px`;
@@ -2211,6 +2234,240 @@
         const minBoxH = stageW <= 640 ? 96 : 160;
         textInput.style.height = `${Math.max(minBoxH, textInput.scrollHeight)}px`;
         return fontSpec;
+      }
+
+      function getGlyphProfile(fontFamily, fontStyle, ch) {
+        const key = `${fontFamily}|${fontStyle}|${ch}`;
+        if (glyphProfileCache.has(key)) return glyphProfileCache.get(key);
+
+        const size = 96;
+        const pFontSize = 58;
+        profileCtx.clearRect(0, 0, size, size);
+        profileCtx.font = `${fontStyle} 700 ${pFontSize}px ${fontFamily}`;
+        profileCtx.fillStyle = '#000000';
+        profileCtx.textAlign = 'center';
+        profileCtx.textBaseline = 'middle';
+        profileCtx.fillText(ch, size / 2, size / 2);
+
+        const data = profileCtx.getImageData(0, 0, size, size).data;
+        let minX = size, maxX = 0, minY = size, maxY = 0;
+        for (let py = 0; py < size; py += 2) {
+          for (let px = 0; px < size; px += 2) {
+            if (data[(py * size + px) * 4 + 3] >= 80) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+          }
+        }
+        if (maxX <= minX || maxY <= minY) {
+          const fallback = {
+            topPts: [{ nx: 0.5, ny: 0.2 }],
+            midPts: [{ nx: 0.5, ny: 0.5 }],
+            lowPts: [{ nx: 0.5, ny: 0.8 }]
+          };
+          glyphProfileCache.set(key, fallback);
+          return fallback;
+        }
+        const bw = Math.max(4, maxX - minX);
+        const bh = Math.max(4, maxY - minY);
+        const topPts = [];
+        const midPts = [];
+        const lowPts = [];
+        for (let py = minY; py <= maxY; py += 3) {
+          for (let px = minX; px <= maxX; px += 3) {
+            if (data[(py * size + px) * 4 + 3] < 85) continue;
+            const nx = (px - minX) / bw;
+            const ny = (py - minY) / bh;
+            if (ny < 0.36) topPts.push({ nx, ny });
+            else if (ny > 0.64) lowPts.push({ nx, ny });
+            else midPts.push({ nx, ny });
+          }
+        }
+        const profile = { topPts, midPts, lowPts };
+        glyphProfileCache.set(key, profile);
+        return profile;
+      }
+
+      function computeTypeGardenStageMetrics() {
+        const uiHidden = document.body.classList.contains('ui-hidden');
+        const isLandscapeTablet = stageW <= 1024 && stageW >= 720 && stageW > stageH;
+        let padR = 0, padB = 0, padTop = 58;
+        if (!uiHidden) {
+          if (stageW > 1024 || isLandscapeTablet) {
+            padR = stageW >= 2400 ? 430 : stageW >= 1680 ? 380 : isLandscapeTablet ? 304 : 320;
+          } else {
+            padB = Math.min(360, Math.max(220, stageH * 0.44));
+          }
+        }
+        const usableW = Math.max(240, stageW - padR - 48);
+        const usableH = Math.max(180, stageH - padB - padTop - 24);
+        const centerX = (stageW - padR) * 0.5;
+        const centerY = padTop + (stageH - padB - padTop) * 0.5;
+        return { centerX, centerY, usableW, usableH };
+      }
+
+      function layoutTypeGardenPureCanvas() {
+        const fontSpec = syncTypographyStyles();
+        const raw = textInput.value || '';
+        const metrics = computeTypeGardenStageMetrics();
+        tgOriginX = metrics.centerX;
+        tgOriginY = metrics.centerY;
+
+        if (!raw.trim()) {
+          measuredChars = [];
+          wrappedLines = [];
+          tgTargetZoom = 1;
+          tgCaretPos = { x: 0, y: 0, h: state.fontSize * 1.05 };
+          return [];
+        }
+
+        maskCtx.save();
+        maskCtx.font = fontSpec;
+        const rawParagraphs = raw.split('\n');
+        const lineGap = state.fontSize * 1.24;
+        const maxUnwrappedW = Math.max(metrics.usableW * 3.1, 2100);
+        const lineEntries = [];
+        let globalCharOffset = 0;
+
+        for (let pi = 0; pi < rawParagraphs.length; pi++) {
+          const pText = rawParagraphs[pi];
+          const fullW = maskCtx.measureText(pText).width;
+          if (fullW <= maxUnwrappedW || !pText.includes(' ')) {
+            lineEntries.push({ text: pText, startIndex: globalCharOffset, width: fullW });
+          } else {
+            // Soft wrap extremely long multi-word paragraphs cleanly onto balanced rows
+            const tokens = pText.split(/( +)/);
+            let curText = '';
+            let curStart = globalCharOffset;
+            let curOffset = globalCharOffset;
+            for (const tok of tokens) {
+              const cand = curText + tok;
+              if (curText.trim() && maskCtx.measureText(cand).width > maxUnwrappedW) {
+                const trimmed = curText.trimEnd();
+                lineEntries.push({
+                  text: trimmed,
+                  startIndex: curStart,
+                  width: maskCtx.measureText(trimmed).width
+                });
+                curText = tok.replace(/^ +/, '');
+                curStart = curOffset + (tok.length - curText.length);
+              } else {
+                curText = cand;
+              }
+              curOffset += tok.length;
+            }
+            if (curText.length || pText.length === 0) {
+              lineEntries.push({
+                text: curText,
+                startIndex: curStart,
+                width: maskCtx.measureText(curText).width
+              });
+            }
+          }
+          globalCharOffset += pText.length + 1;
+        }
+
+        let widestW = 1;
+        for (const le of lineEntries) {
+          if (le.width > widestW) widestW = le.width;
+        }
+        const totalBlockH = Math.max(lineGap, lineEntries.length * lineGap);
+        const fitZoomW = (metrics.usableW * 0.84) / widestW;
+        const fitZoomH = (metrics.usableH * 0.72) / totalBlockH;
+        tgTargetZoom = Math.min(1, Math.max(0.24, Math.min(fitZoomW, fitZoomH)));
+        if (Math.abs(tgTargetZoom - tgCurZoom) < 0.002) tgCurZoom = tgTargetZoom;
+
+        const chars = [];
+        const finalLines = [];
+        let wordIdx = 0;
+        let charInWord = 0;
+        let inWord = false;
+        const closeWord = () => {
+          if (inWord && chars.length) {
+            chars[chars.length - 1].isWordEnd = true;
+            wordIdx += 1;
+          }
+          inWord = false;
+          charInWord = 0;
+        };
+
+        const totalH = (lineEntries.length - 1) * lineGap;
+        const caretIdx = typeof textInput.selectionStart === 'number' ? textInput.selectionStart : raw.length;
+        let foundCaret = false;
+
+        for (let li = 0; li < lineEntries.length; li++) {
+          const le = lineEntries[li];
+          const lx = -le.width * 0.5;
+          const midY = li * lineGap - totalH * 0.5;
+          finalLines.push({
+            text: le.text,
+            startIndex: le.startIndex,
+            x: lx,
+            midY,
+            width: le.width,
+            height: state.fontSize * 1.05,
+            fontSpec
+          });
+
+          for (let ci = 0; ci < le.text.length; ci++) {
+            const globalIdx = le.startIndex + ci;
+            const ch = le.text[ci];
+            const advBefore = ci > 0 ? maskCtx.measureText(le.text.slice(0, ci)).width : 0;
+            const advNext = maskCtx.measureText(le.text.slice(0, ci + 1)).width;
+            const cxLeft = lx + advBefore;
+            const cw = Math.max(4, advNext - advBefore);
+
+            if (!foundCaret && caretIdx <= globalIdx) {
+              tgCaretPos = { x: cxLeft, y: midY, h: state.fontSize * 1.02 };
+              foundCaret = true;
+            }
+
+            if (/\s/.test(ch)) {
+              closeWord();
+            } else {
+              const chH = state.fontSize * 0.96;
+              const cyTop = midY - chH * 0.5;
+              chars.push({
+                ch,
+                index: globalIdx,
+                lineIdx: li,
+                wordIndex: wordIdx,
+                charInWord,
+                isWordStart: !inWord,
+                isWordEnd: false,
+                key: `${wordIdx}:${charInWord}:${ch}`,
+                x: cxLeft,
+                y: cyTop,
+                w: cw,
+                h: chH,
+                cx: cxLeft + cw * 0.5,
+                cy: midY,
+                lineMidY: midY
+              });
+              inWord = true;
+              charInWord += 1;
+            }
+          }
+
+          if (!foundCaret && caretIdx <= le.startIndex + le.text.length) {
+            tgCaretPos = { x: lx + le.width, y: midY, h: state.fontSize * 1.02 };
+            foundCaret = true;
+          }
+          closeWord();
+        }
+
+        if (!foundCaret) {
+          const lastLn = finalLines[finalLines.length - 1];
+          tgCaretPos = lastLn
+            ? { x: lastLn.x + lastLn.width, y: lastLn.midY, h: state.fontSize * 1.02 }
+            : { x: 0, y: 0, h: state.fontSize * 1.02 };
+        }
+
+        maskCtx.restore();
+        measuredChars = chars;
+        return finalLines;
       }
 
       function measureWrappedLines() {
@@ -2358,18 +2615,282 @@
         return pts;
       }
 
-      function generateTypeGardenLayout(preserveBloom, imgData, W, H, scaleMult, densityFactor) {
+      function buildTypeGardenCharCluster(chObj, rosePool, canPlaceRose, fs, densityFactor, segBounds, hasMultiLines, now, animEnabled, ci) {
+        const fontStyle = 'normal';
+        const profile = getGlyphProfile(state.fontFamily, fontStyle, chObj.ch);
+        const hashMix32 = (a, b, c, d) => {
+          let h = (a * 374761393 + b * 668265263 + c * 2147483647 + d * 1274126177) >>> 0;
+          h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
+          h = Math.imul(h ^ (h >>> 13), 3266489917) >>> 0;
+          return (h ^ (h >>> 16)) >>> 0;
+        };
+
+        const crand = mulberry32(
+          hashMix32(chObj.wordIndex + 11, chObj.index + 37, chObj.ch.charCodeAt(0), state.seed)
+        );
+
+        const toAbs = pt => ({
+          x: chObj.x + pt.nx * chObj.w,
+          y: chObj.y + pt.ny * chObj.h
+        });
+        const topPts = profile.topPts.map(toAbs);
+        const midPts = profile.midPts.map(toAbs);
+        const lowerPts = profile.lowPts.map(toAbs);
+
+        const pickAnchor = (arr, fallbackX, fallbackY) => {
+          if (!arr.length) return { x: fallbackX, y: fallbackY };
+          return arr[Math.floor(crand() * arr.length)];
+        };
+
+        const branches = [];
+        const roses = [];
+        const singleCharMode = measuredChars.length === 1;
+        const wb = segBounds.get(`${chObj.lineIdx}:${chObj.wordIndex}`) || {
+          minX: chObj.x,
+          maxX: chObj.x + chObj.w,
+          minY: chObj.y,
+          maxY: chObj.y + chObj.h
+        };
+        const maxUpRise = hasMultiLines ? fs * (0.12 + crand() * 0.14) : fs * (0.14 + crand() * 0.24);
+        const maxDownDrop = hasMultiLines ? fs * (0.08 + crand() * 0.12) : fs * (0.10 + crand() * 0.22);
+        const clampInWord = tx => Math.max(wb.minX - fs * 0.36, Math.min(wb.maxX + fs * 0.28, tx));
+
+        const archetypeRoll = crand();
+        const isSkipChar = !singleCharMode && !chObj.isWordStart && !chObj.isWordEnd && archetypeRoll < 0.22;
+
+        if (!isSkipChar) {
+          const archetype = singleCharMode
+            ? 0
+            : archetypeRoll < 0.44
+              ? 0
+              : archetypeRoll < 0.68
+                ? 1
+                : archetypeRoll < 0.86
+                  ? 2
+                  : 3;
+
+          const startPool = crand() < 0.45 ? topPts : crand() < 0.72 ? midPts : lowerPts;
+          const startAnchor = pickAnchor(
+            startPool.length ? startPool : (midPts.length ? midPts : topPts),
+            chObj.x + chObj.w * (0.25 + crand() * 0.5),
+            chObj.y + chObj.h * (0.35 + crand() * 0.4)
+          );
+          const sweepDir = crand() < 0.5 ? 1 : -1;
+
+          let endX, endY, c1x, c1y, c2x, c2y;
+          if (archetype === 0) {
+            const span = fs * (0.45 + crand() * 0.85);
+            endX = clampInWord(startAnchor.x + sweepDir * span);
+            endY = chObj.y + chObj.h * (0.04 + crand() * 0.18) - maxUpRise * (0.5 + crand() * 0.5);
+            const bowH = fs * (0.22 + crand() * 0.28);
+            c1x = clampInWord(startAnchor.x + sweepDir * span * 0.22);
+            c1y = startAnchor.y - bowH;
+            c2x = clampInWord(endX - sweepDir * span * 0.25);
+            c2y = endY - bowH * 0.45;
+          } else if (archetype === 1) {
+            const wSwing = fs * (0.16 + crand() * 0.24) * sweepDir;
+            endX = clampInWord(chObj.cx + wSwing);
+            const upWard = crand() < 0.6;
+            endY = upWard
+              ? (chObj.y - maxUpRise * (0.3 + crand() * 0.5))
+              : (chObj.y + chObj.h + maxDownDrop * (0.3 + crand() * 0.6));
+            c1x = clampInWord(startAnchor.x - wSwing * 0.9);
+            c1y = (startAnchor.y + endY) * 0.5;
+            c2x = clampInWord(endX + wSwing * 0.85);
+            c2y = (startAnchor.y + endY) * 0.5 + (upWard ? fs * 0.12 : -fs * 0.12);
+          } else if (archetype === 2) {
+            const runSpan = fs * (0.52 + crand() * 0.72);
+            endX = clampInWord(startAnchor.x + sweepDir * runSpan);
+            const baseLineY = chObj.y + chObj.h * (0.72 + crand() * 0.26) + maxDownDrop * 0.35;
+            endY = baseLineY + (crand() - 0.5) * fs * 0.18;
+            const waveAmp = fs * (0.14 + crand() * 0.18) * (crand() < 0.5 ? 1 : -1);
+            c1x = clampInWord(startAnchor.x + sweepDir * runSpan * 0.32);
+            c1y = startAnchor.y + waveAmp;
+            c2x = clampInWord(startAnchor.x + sweepDir * runSpan * 0.68);
+            c2y = endY - waveAmp;
+          } else {
+            const span = fs * (0.28 + crand() * 0.42);
+            endX = clampInWord(chObj.cx + sweepDir * span);
+            endY = chObj.y - maxUpRise * (0.55 + crand() * 0.45);
+            c1x = clampInWord(startAnchor.x + sweepDir * fs * 0.06);
+            c1y = startAnchor.y - fs * 0.26;
+            c2x = clampInWord(endX - sweepDir * fs * 0.22);
+            c2y = endY + fs * 0.1;
+          }
+
+          const mainPts = sampleCubicBezierPoints(startAnchor.x, startAnchor.y, c1x, c1y, c2x, c2y, endX, endY, 26);
+
+          const mainLeaves = [];
+          const leafPattern = Math.floor(crand() * 4);
+          const leafSpots = leafPattern === 0
+            ? [0.28, 0.52, 0.76]
+            : leafPattern === 1
+              ? [0.36, 0.72]
+              : leafPattern === 2
+                ? [0.24, 0.44, 0.64, 0.84]
+                : [0.46];
+          leafSpots.forEach((uPos, li) => {
+            if (crand() < 0.82) {
+              mainLeaves.push({
+                u: Math.min(0.9, Math.max(0.15, uPos + (crand() - 0.5) * 0.08)),
+                side: ((li + Math.floor(crand() * 2)) % 2 === 0) ? 1 : -1,
+                size: fs * (0.12 + crand() * 0.08)
+              });
+            }
+          });
+
+          const sizeTier = crand();
+          const roseSize = singleCharMode
+            ? fs * (0.56 + crand() * 0.14)
+            : sizeTier < 0.34
+              ? fs * (0.52 + crand() * 0.18)
+              : sizeTier < 0.72
+                ? fs * (0.36 + crand() * 0.12)
+                : fs * (0.24 + crand() * 0.10);
+
+          const wantMainRose = singleCharMode || (crand() < (0.36 + densityFactor * 0.34));
+          let mainTendril = null;
+          if (wantMainRose && canPlaceRose(endX, endY, roseSize)) {
+            rosePool.push({ x: endX, y: endY, size: roseSize });
+            roses.push({
+              x: endX,
+              y: endY,
+              size: roseSize,
+              rot: (crand() - 0.5) * 0.9,
+              seed: Math.floor(crand() * 10000),
+              depth: (singleCharMode || crand() < 0.62) ? 'front' : 'behind',
+              phase: crand() * Math.PI * 2
+            });
+          } else {
+            mainTendril = { turns: 1.4 + crand() * 1.2, radius: fs * (0.055 + crand() * 0.045), dir: crand() < 0.5 ? 1 : -1 };
+          }
+
+          branches.push({
+            points: mainPts,
+            width: Math.max(1.9, fs * (0.023 + crand() * 0.008)),
+            depth: crand() < 0.54 ? 'front' : 'behind',
+            thorns: [0.22, 0.45, 0.68, 0.85].filter(() => crand() < 0.62),
+            leaves: mainLeaves,
+            tendril: mainTendril,
+            phase: crand() * Math.PI * 2
+          });
+
+          if (singleCharMode || chObj.isWordStart || archetype === 3 || crand() < 0.44) {
+            const secOrigin = pickAnchor(
+              (archetype === 2 ? topPts : lowerPts).length
+                ? (archetype === 2 ? topPts : lowerPts)
+                : midPts,
+              chObj.x + chObj.w * (0.2 + crand() * 0.6),
+              chObj.y + chObj.h * (archetype === 2 ? 0.25 : 0.78)
+            );
+            const secDir = (chObj.isWordStart && crand() < 0.7) ? -1 : (crand() < 0.5 ? -1 : 1);
+            const secSpan = fs * (0.28 + crand() * 0.48) * secDir;
+            const secEndX = clampInWord(secOrigin.x + secSpan);
+            const secEndY = secOrigin.y + (archetype === 2 ? -maxUpRise * 0.8 : maxDownDrop * (0.45 + crand() * 0.55));
+            const secBow = fs * (0.08 + crand() * 0.14) * (crand() < 0.5 ? 1 : -1);
+            const secPts = sampleCubicBezierPoints(
+              secOrigin.x,
+              secOrigin.y,
+              clampInWord(secOrigin.x + secSpan * 0.34),
+              secOrigin.y + secBow,
+              clampInWord(secEndX - secSpan * 0.28),
+              secEndY - secBow * 0.6,
+              secEndX,
+              secEndY,
+              20
+            );
+            const secLeaves = [0.32, 0.58, 0.80]
+              .filter(() => crand() < 0.78)
+              .map((u, idx) => ({ u, side: idx % 2 === 0 ? -1 : 1, size: fs * (0.12 + crand() * 0.06) }));
+
+            const secRosePt = secPts[Math.floor(secPts.length * (0.48 + crand() * 0.45))] || { x: secEndX, y: secEndY };
+            const secRoseSize = fs * (0.24 + crand() * 0.18);
+            if ((singleCharMode || crand() < (0.28 + densityFactor * 0.22)) && canPlaceRose(secRosePt.x, secRosePt.y, secRoseSize)) {
+              rosePool.push({ x: secRosePt.x, y: secRosePt.y, size: secRoseSize });
+              roses.push({
+                x: secRosePt.x,
+                y: secRosePt.y,
+                size: secRoseSize,
+                rot: (crand() - 0.5) * 0.8,
+                seed: Math.floor(crand() * 10000),
+                depth: crand() < 0.6 ? 'front' : 'behind',
+                phase: crand() * Math.PI * 2
+              });
+            }
+
+            branches.push({
+              points: secPts,
+              width: Math.max(1.6, fs * (0.02 + crand() * 0.006)),
+              depth: crand() < 0.5 ? 'front' : 'behind',
+              thorns: [0.3, 0.68].filter(() => crand() < 0.65),
+              leaves: secLeaves,
+              tendril: crand() < 0.85 ? { turns: 1.5 + crand() * 0.9, radius: fs * (0.048 + crand() * 0.024), dir: secDir } : null,
+              phase: crand() * Math.PI * 2
+            });
+          }
+        }
+
+        if (chObj.isWordEnd) {
+          const rightStart = {
+            x: chObj.x + chObj.w * 0.78,
+            y: chObj.y + chObj.h * (0.48 + crand() * 0.22)
+          };
+          const endX = chObj.x + chObj.w + fs * (0.18 + crand() * 0.14);
+          const endY = rightStart.y + (crand() - 0.55) * fs * 0.22;
+          const cutPts = sampleCubicBezierPoints(
+            rightStart.x,
+            rightStart.y,
+            rightStart.x + fs * 0.12,
+            rightStart.y + (crand() - 0.5) * fs * 0.2,
+            endX - fs * 0.06,
+            endY + (crand() - 0.5) * fs * 0.14,
+            endX,
+            endY,
+            18
+          );
+          branches.push({
+            points: cutPts,
+            width: Math.max(1.6, fs * 0.02),
+            depth: 'behind',
+            thorns: crand() < 0.7 ? [0.46] : [],
+            leaves: crand() < 0.68 ? [{ u: 0.52, side: crand() < 0.5 ? -1 : 1, size: fs * 0.13 }] : [],
+            tendril: { turns: 1.9 + crand() * 0.5, radius: fs * (0.055 + crand() * 0.02), dir: crand() < 0.5 ? -1 : 1 },
+            phase: crand() * Math.PI * 2
+          });
+        }
+
+        return {
+          key: chObj.key,
+          originX: chObj.x,
+          originY: chObj.lineMidY,
+          wasSingle: singleCharMode,
+          isEndTendrilBuilt: chObj.isWordEnd,
+          birthTime: animEnabled ? now - Math.min(40, ci * 15) : now - 1000,
+          duration: 580,
+          branches,
+          roses,
+          phase: crand() * Math.PI * 2
+        };
+      }
+
+      function generateTypeGardenLayout(preserveBloom, scaleMult, densityFactor) {
         const prevMap = typeGardenClusterMap;
         const nextMap = new Map();
         const now = performance.now();
         const animEnabled = state.bloomOnType;
+        const tgSig = `${state.fontFamily}|${state.fontSize}|${state.flowerScale}|${state.density}|${state.seed}|${wrappedLines.length > 1 ? 1 : 0}`;
+        const canReuseClusters = preserveBloom && tgSig === tgLastBuildSig;
+        tgLastBuildSig = tgSig;
 
         if (preserveBloom && animEnabled && state.textMode === 'typegarden') {
           const aliveKeys = new Set(measuredChars.map(c => c.key));
           for (const [k, oldCluster] of prevMap.entries()) {
             if (!aliveKeys.has(k) && typeGardenWithering.length < 18) {
+              const anim = charAnimMap.get(k);
               typeGardenWithering.push({
                 ...oldCluster,
+                frozenDx: anim ? (anim.curX - oldCluster.originX) : 0,
+                frozenDy: anim ? (anim.curY - oldCluster.originY) : 0,
                 witherStart: now,
                 witherDuration: 360
               });
@@ -2379,35 +2900,16 @@
           typeGardenWithering = [];
         }
 
-        const alphaAt = (px, py) => {
-          const ix = Math.round(px);
-          const iy = Math.round(py);
-          if (ix < 0 || iy < 0 || ix >= W || iy >= H) return 0;
-          return imgData[(iy * W + ix) * 4 + 3];
-        };
-
-        const rosePool = [];
-        const minRoseDist = Math.max(44, (84 - densityFactor * 26) * scaleMult);
-        const canPlaceRose = (rx, ry, rSize) => {
-          const dMin = Math.max(minRoseDist * 0.72, rSize * 0.72);
-          for (let i = 0; i < rosePool.length; i++) {
-            const p = rosePool[i];
-            if (Math.hypot(p.x - rx, p.y - ry) < dMin) return false;
-          }
-          return true;
-        };
-
         const fs = state.fontSize * (state.flowerScale / 100);
         const singleCharMode = measuredChars.length === 1;
-        const clusters = [];
-
-        // Track per-word horizontal bounds so sweeping cross-letter arches stay cleanly inside each word
-        const wordBounds = new Map();
+        const hasMultiLines = wrappedLines.length > 1;
+        const segBounds = new Map();
         for (const c of measuredChars) {
-          let wb = wordBounds.get(c.wordIndex);
+          const sk = `${c.lineIdx}:${c.wordIndex}`;
+          let wb = segBounds.get(sk);
           if (!wb) {
             wb = { minX: c.x, maxX: c.x + c.w, minY: c.y, maxY: c.y + c.h };
-            wordBounds.set(c.wordIndex, wb);
+            segBounds.set(sk, wb);
           } else {
             wb.minX = Math.min(wb.minX, c.x);
             wb.maxX = Math.max(wb.maxX, c.x + c.w);
@@ -2416,7 +2918,6 @@
           }
         }
 
-        // Update smooth per-character horizontal glide & pop-in states
         const nextCharAnim = new Map();
         for (const c of measuredChars) {
           const prevAnim = charAnimMap.get(c.key);
@@ -2440,214 +2941,51 @@
         }
         charAnimMap = nextCharAnim;
 
+        const baseRoseGap = Math.max(54, (98 - densityFactor * 24) * scaleMult);
+        const rosePool = [];
+        const canPlaceRose = (rx, ry, rSize) => {
+          for (let i = 0; i < rosePool.length; i++) {
+            const p = rosePool[i];
+            const minSep = Math.max(baseRoseGap * 0.72, (p.size + rSize) * 0.48);
+            if (Math.hypot(p.x - rx, p.y - ry) < minSep) return false;
+          }
+          return true;
+        };
+
+        // Pre-populate rosePool from reused surviving clusters so newly typed chars never collide
+        const clusters = [];
         for (let ci = 0; ci < measuredChars.length; ci++) {
           const chObj = measuredChars[ci];
           const prev = prevMap.get(chObj.key);
-          const birthTime = (preserveBloom && prev)
-            ? prev.birthTime
-            : (animEnabled ? now - Math.min(60, ci * 22) : now - 1000);
-
-          const crand = mulberry32(
-            ((chObj.wordIndex + 1) * 7919) ^
-            ((chObj.charInWord + 1) * 104729) ^
-            (chObj.ch.charCodeAt(0) * 131) ^
-            state.seed
-          );
-
-          // Sample real glyph stroke anchor pixels inside this character's bounds
-          const topPts = [];
-          const lowerPts = [];
-          const midPts = [];
-          const step = Math.max(2, Math.round(state.fontSize * 0.025));
-          const xMin = Math.max(2, Math.floor(chObj.x - 2));
-          const xMax = Math.min(W - 2, Math.ceil(chObj.x + chObj.w + 2));
-          const yMin = Math.max(2, Math.floor(chObj.y - 2));
-          const yMax = Math.min(H - 2, Math.ceil(chObj.y + chObj.h + 2));
-
-          for (let py = yMin; py <= yMax; py += step) {
-            for (let px = xMin; px <= xMax; px += step) {
-              if (alphaAt(px, py) < 85) continue;
-              const relY = (py - chObj.y) / Math.max(1, chObj.h);
-              if (relY < 0.36) topPts.push({ x: px, y: py });
-              else if (relY > 0.64) lowerPts.push({ x: px, y: py });
-              else midPts.push({ x: px, y: py });
+          if (
+            canReuseClusters &&
+            prev &&
+            prev.wasSingle === singleCharMode &&
+            prev.isEndTendrilBuilt === chObj.isWordEnd
+          ) {
+            const dx = chObj.x - prev.originX;
+            const dy = chObj.lineMidY - prev.originY;
+            for (const r of prev.roses) {
+              rosePool.push({ x: r.x + dx, y: r.y + dy, size: r.size });
             }
-          }
-
-          const pickAnchor = (arr, fallbackX, fallbackY) => {
-            if (!arr.length) return { x: fallbackX, y: fallbackY };
-            return arr[Math.floor(crand() * arr.length)];
-          };
-
-          const branches = [];
-          const roses = [];
-          const wb = wordBounds.get(chObj.wordIndex) || { minX: chObj.x, maxX: chObj.x + chObj.w };
-          const wordSpanLeft = Math.max(fs * 0.28, (chObj.x - wb.minX) + fs * 0.24);
-          const wordSpanRight = Math.max(fs * 0.24, (wb.maxX - (chObj.x + chObj.w)) + fs * 0.22);
-
-          // Clamp horizontal reaches strictly within word boundary so spaces cleanly separate words
-          const clampInWord = (tx) => Math.max(wb.minX - fs * 0.34, Math.min(wb.maxX + fs * 0.26, tx));
-
-          // 1. Primary sweeping S-curve vine across/upward (richer diagonal reach within the word)
-          const startAnchor = pickAnchor(
-            midPts.length ? midPts : lowerPts,
-            chObj.x + chObj.w * 0.35,
-            chObj.y + chObj.h * 0.68
-          );
-          const crestAnchor = pickAnchor(
-            topPts,
-            chObj.cx + (crand() - 0.5) * chObj.w * 0.4,
-            chObj.y + chObj.h * 0.22
-          );
-          const sweepDir = crand() < 0.5 ? 1 : -1;
-          const upX = clampInWord(crestAnchor.x + sweepDir * Math.min(fs * 0.62, sweepDir > 0 ? wordSpanRight * 0.72 : wordSpanLeft * 0.72));
-          const upY = chObj.y + chObj.h * (0.02 + crand() * 0.14) - fs * (0.10 + crand() * 0.18);
-          const upPts = sampleCubicBezierPoints(
-            startAnchor.x,
-            startAnchor.y,
-            clampInWord(startAnchor.x - sweepDir * fs * 0.22),
-            (startAnchor.y + upY) * 0.54,
-            clampInWord((startAnchor.x + upX) * 0.5 + sweepDir * fs * 0.26),
-            upY + fs * 0.16,
-            upX,
-            upY,
-            28
-          );
-
-          const upLeaves = [];
-          [0.34, 0.56, 0.78].forEach((uPos, li) => {
-            if (crand() < (li < 2 ? 0.88 : 0.65)) {
-              upLeaves.push({
-                u: uPos + (crand() - 0.5) * 0.08,
-                side: li % 2 === 0 ? 1 : -1,
-                size: fs * (0.14 + crand() * 0.07)
-              });
-            }
-          });
-          const wantCrestRose = singleCharMode || (crand() < (0.48 + densityFactor * 0.28));
-          const crestSize = fs * (0.46 + crand() * 0.22);
-          let upTendril = null;
-          if (wantCrestRose && canPlaceRose(upX, upY, crestSize)) {
-            rosePool.push({ x: upX, y: upY });
-            roses.push({
-              x: upX,
-              y: upY,
-              size: crestSize,
-              rot: (crand() - 0.5) * 0.6,
-              seed: Math.floor(crand() * 10000),
-              depth: (singleCharMode || crand() < 0.68) ? 'front' : 'behind',
-              phase: crand() * Math.PI * 2
-            });
+            clusters.push(prev);
+            nextMap.set(chObj.key, prev);
           } else {
-            upTendril = { turns: 1.6 + crand() * 0.9, radius: fs * (0.065 + crand() * 0.04), dir: crand() < 0.5 ? 1 : -1 };
-          }
-          branches.push({
-            points: upPts,
-            width: Math.max(2.0, fs * 0.028),
-            depth: crand() < 0.55 ? 'front' : 'behind',
-            thorns: [0.22, 0.48, 0.74].filter(() => crand() < 0.8),
-            leaves: upLeaves,
-            tendril: upTendril,
-            phase: crand() * Math.PI * 2
-          });
-
-          // 2. Lower serif / arching spray sweeping cleanly below or sideways within the word
-          if (singleCharMode || chObj.isWordStart || crand() < (0.62 + densityFactor * 0.28)) {
-            const lowStart = pickAnchor(
-              lowerPts.length ? lowerPts : midPts,
-              chObj.x + chObj.w * 0.5,
-              chObj.y + chObj.h * 0.76
+            const fresh = buildTypeGardenCharCluster(
+              chObj,
+              rosePool,
+              canPlaceRose,
+              fs,
+              densityFactor,
+              segBounds,
+              hasMultiLines,
+              now,
+              animEnabled,
+              ci
             );
-            const goLeft = singleCharMode || chObj.isWordStart || crand() < 0.52;
-            const spanDist = goLeft ? Math.min(fs * 0.56, wordSpanLeft * 0.8) : Math.min(fs * 0.56, wordSpanRight * 0.8);
-            const lowEndX = clampInWord(lowStart.x + (goLeft ? -spanDist : spanDist));
-            const lowEndY = chObj.y + chObj.h * (0.76 + crand() * 0.28);
-            const lowPts = sampleCubicBezierPoints(
-              lowStart.x,
-              lowStart.y,
-              clampInWord(lowStart.x + (goLeft ? -spanDist : spanDist) * 0.38),
-              lowStart.y + fs * (0.06 + crand() * 0.14),
-              clampInWord(lowEndX - (goLeft ? -spanDist : spanDist) * 0.22),
-              lowEndY - fs * (0.04 + crand() * 0.12),
-              lowEndX,
-              lowEndY,
-              24
-            );
-            const lowLeaves = [
-              { u: 0.34, side: -1, size: fs * (0.14 + crand() * 0.06) },
-              { u: 0.58, side: 1, size: fs * (0.15 + crand() * 0.06) },
-              { u: 0.82, side: -1, size: fs * (0.13 + crand() * 0.05) }
-            ].filter((_, idx) => singleCharMode || chObj.isWordStart || idx < 2 || crand() < 0.65);
-
-            const lowerRoseAnchorIdx = Math.floor(lowPts.length * 0.55);
-            const lrp = lowPts[lowerRoseAnchorIdx] || { x: lowEndX, y: lowEndY };
-            const lowRoseSize = fs * (0.28 + crand() * 0.16);
-            if ((singleCharMode || crand() < (0.36 + densityFactor * 0.2)) && canPlaceRose(lrp.x, lrp.y, lowRoseSize)) {
-              rosePool.push({ x: lrp.x, y: lrp.y });
-              roses.push({
-                x: lrp.x,
-                y: lrp.y,
-                size: lowRoseSize,
-                rot: (crand() - 0.5) * 0.7,
-                seed: Math.floor(crand() * 10000),
-                depth: crand() < 0.65 ? 'front' : 'behind',
-                phase: crand() * Math.PI * 2
-              });
-            }
-
-            branches.push({
-              points: lowPts,
-              width: Math.max(1.8, fs * 0.024),
-              depth: crand() < 0.52 ? 'front' : 'behind',
-              thorns: [0.28, 0.68].filter(() => crand() < 0.78),
-              leaves: lowLeaves,
-              tendril: { turns: 1.75, radius: fs * 0.058, dir: goLeft ? -1 : 1 },
-              phase: crand() * Math.PI * 2
-            });
+            clusters.push(fresh);
+            nextMap.set(chObj.key, fresh);
           }
-
-          // 3. Space-cuts end tendril (terminates each word neatly with an organic right coil)
-          if (chObj.isWordEnd) {
-            const rightStart = {
-              x: chObj.x + chObj.w * 0.78,
-              y: chObj.y + chObj.h * (0.56 + crand() * 0.14)
-            };
-            const endX = chObj.x + chObj.w + fs * (0.18 + crand() * 0.12);
-            const endY = rightStart.y - fs * (0.04 + crand() * 0.12);
-            const cutPts = sampleCubicBezierPoints(
-              rightStart.x,
-              rightStart.y,
-              rightStart.x + fs * 0.12,
-              rightStart.y + fs * 0.12,
-              endX - fs * 0.06,
-              endY + fs * 0.08,
-              endX,
-              endY,
-              20
-            );
-            branches.push({
-              points: cutPts,
-              width: Math.max(1.6, fs * 0.02),
-              depth: 'behind',
-              thorns: [0.46],
-              leaves: crand() < 0.7 ? [{ u: 0.54, side: -1, size: fs * 0.13 }] : [],
-              tendril: { turns: 2.0, radius: fs * 0.062, dir: -1 },
-              phase: crand() * Math.PI * 2
-            });
-          }
-
-          const cluster = {
-            key: chObj.key,
-            anchorX: chObj.x,
-            anchorY: chObj.lineMidY,
-            birthTime,
-            duration: 620,
-            branches,
-            roses,
-            phase: crand() * Math.PI * 2
-          };
-          clusters.push(cluster);
-          nextMap.set(chObj.key, cluster);
         }
 
         typeGardenClusters = clusters;
@@ -2666,19 +3004,48 @@
 
       function generateFloralLayout(preserveBloom = true) {
         if (!stageW || !stageH) return;
+
+        const densityFactor = state.density / 100; // 0.25..1.0
+        const fontRatio = Math.max(0.34, state.fontSize / 134);
+        const scaleMult = (state.flowerScale / 100) * fontRatio;
+
+        if (state.textMode === 'typegarden') {
+          wrappedLines = layoutTypeGardenPureCanvas();
+          if (!wrappedLines.length) {
+            if (preserveBloom && state.bloomOnType && typeGardenClusterMap.size) {
+              const now = performance.now();
+              for (const oldCluster of typeGardenClusterMap.values()) {
+                if (typeGardenWithering.length < 18) {
+                  const anim = charAnimMap.get(oldCluster.key);
+                  typeGardenWithering.push({
+                    ...oldCluster,
+                    frozenDx: anim ? (anim.curX - oldCluster.originX) : 0,
+                    frozenDy: anim ? (anim.curY - oldCluster.originY) : 0,
+                    witherStart: now,
+                    witherDuration: 360
+                  });
+                }
+              }
+            } else {
+              typeGardenWithering = [];
+            }
+            typeGardenClusters = [];
+            typeGardenClusterMap = new Map();
+            charAnimMap.clear();
+            glyphNodes = [];
+            stems = [];
+            leafPlacements = [];
+            bloomCountLabel.textContent = 'Type anything to bloom';
+            return;
+          }
+          generateTypeGardenLayout(preserveBloom, scaleMult, densityFactor);
+          return;
+        }
+
         wrappedLines = measureWrappedLines();
 
         if (!wrappedLines.length) {
-          if (state.textMode === 'typegarden' && preserveBloom && state.bloomOnType && typeGardenClusterMap.size) {
-            const now = performance.now();
-            for (const oldCluster of typeGardenClusterMap.values()) {
-              if (typeGardenWithering.length < 18) {
-                typeGardenWithering.push({ ...oldCluster, witherStart: now, witherDuration: 360 });
-              }
-            }
-          } else {
-            typeGardenWithering = [];
-          }
+          typeGardenWithering = [];
           typeGardenClusters = [];
           typeGardenClusterMap = new Map();
           glyphNodes = [];
@@ -2688,38 +3055,39 @@
           return;
         }
 
-        // Paint exact glyph strokes onto mask canvas to sample real ink & contours
-        maskCanvas.width = Math.max(1, Math.floor(stageW));
-        maskCanvas.height = Math.max(1, Math.floor(stageH));
-        maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
-        maskCtx.fillStyle = '#000000';
-        maskCtx.textBaseline = 'middle';
-        maskCtx.textAlign = 'left';
-
-        let scanMinX = maskCanvas.width, scanMinY = maskCanvas.height, scanMaxX = 0, scanMaxY = 0;
+        // Crop maskCanvas strictly around wrappedLines bounding box to eliminate full-screen getImageData stalls
+        let scanMinX = stageW, scanMinY = stageH, scanMaxX = 0, scanMaxY = 0;
+        const pad = Math.max(24, state.fontSize * 0.45);
         for (const line of wrappedLines) {
           if (!line.text.trim()) continue;
-          maskCtx.font = line.fontSpec;
-          maskCtx.fillText(line.text, line.x, line.midY);
-          const pad = Math.max(24, state.fontSize * 0.45);
           scanMinX = Math.min(scanMinX, Math.floor(line.x - pad));
           scanMaxX = Math.max(scanMaxX, Math.ceil(line.x + line.width + pad));
           scanMinY = Math.min(scanMinY, Math.floor(line.midY - line.height * 0.75 - pad));
           scanMaxY = Math.max(scanMaxY, Math.ceil(line.midY + line.height * 0.75 + pad));
         }
 
-        const imgData = maskCtx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
-        const W = maskCanvas.width;
-        const H = maskCanvas.height;
+        const cropX = Math.max(0, Math.floor(scanMinX));
+        const cropY = Math.max(0, Math.floor(scanMinY));
+        const cropX1 = Math.min(Math.ceil(stageW), Math.ceil(scanMaxX));
+        const cropY1 = Math.min(Math.ceil(stageH), Math.ceil(scanMaxY));
+        const cropW = Math.max(1, cropX1 - cropX);
+        const cropH = Math.max(1, cropY1 - cropY);
 
-        const densityFactor = state.density / 100; // 0.25..1.0
-        const fontRatio = Math.max(0.34, state.fontSize / 134);
-        const scaleMult = (state.flowerScale / 100) * fontRatio;
+        maskCanvas.width = cropW;
+        maskCanvas.height = cropH;
+        maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+        maskCtx.clearRect(0, 0, cropW, cropH);
+        maskCtx.fillStyle = '#000000';
+        maskCtx.textBaseline = 'middle';
+        maskCtx.textAlign = 'left';
 
-        if (state.textMode === 'typegarden') {
-          generateTypeGardenLayout(preserveBloom, imgData, W, H, scaleMult, densityFactor);
-          return;
+        for (const line of wrappedLines) {
+          if (!line.text.trim()) continue;
+          maskCtx.font = line.fontSpec;
+          maskCtx.fillText(line.text, line.x - cropX, line.midY - cropY);
         }
+
+        const imgData = maskCtx.getImageData(0, 0, cropW, cropH).data;
 
         const topCrestPts = [];
         const deepInteriorPts = [];
@@ -2727,14 +3095,16 @@
         const edgePts = [];
         const step = Math.max(2, Math.round(state.fontSize * 0.022));
         const deepPad = Math.max(4, Math.round(state.fontSize * 0.036));
-        const x0 = Math.max(2, scanMinX);
-        const y0 = Math.max(2, scanMinY);
-        const x1 = Math.min(W - 2, scanMaxX);
-        const y1 = Math.min(H - 2, scanMaxY);
+        const x0 = cropX + 2;
+        const y0 = cropY + 2;
+        const x1 = cropX1 - 2;
+        const y1 = cropY1 - 2;
 
         const alphaAt = (px, py) => {
-          if (px < 0 || py < 0 || px >= W || py >= H) return 0;
-          return imgData[(py * W + px) * 4 + 3];
+          const lx = px - cropX;
+          const ly = py - cropY;
+          if (lx < 0 || ly < 0 || lx >= cropW || ly >= cropH) return 0;
+          return imgData[(ly * cropW + lx) * 4 + 3];
         };
 
         const hasInkNear = (px, py, radius) => {
@@ -3049,7 +3419,7 @@
       }
 
       // ------------ Interactive Spring Physics & Garden Butterflies ------------
-      function stepFlowerSpring(owner, bx, by, weight = 1, isExport = false) {
+      function stepFlowerSpring(owner, bx, by, weight = 1, isExport = false, ptrX = pointer.x, ptrY = pointer.y, ptrScale = 1) {
         let sp = owner._spring;
         if (!sp) {
           sp = { ox: 0, oy: 0, vx: 0, vy: 0, rot: 0, rvel: 0, boost: 0 };
@@ -3057,16 +3427,16 @@
         }
         if (isExport) return { ox: 0, oy: 0, rot: 0, boost: 0, active: false };
 
-        const reactR = Math.max(125, state.fontSize * 1.22);
+        const reactR = Math.max(125, state.fontSize * 1.22) * ptrScale;
         if (pointer.active) {
-          const dx = bx - pointer.x;
-          const dy = by - pointer.y;
+          const dx = bx - ptrX;
+          const dy = by - ptrY;
           const dist = Math.hypot(dx, dy);
           if (dist < reactR && dist > 0.5) {
             const falloff = Math.pow(1 - dist / reactR, 1.45);
             const inv = 1 / dist;
-            sp.vx += (dx * inv * 2.4 + pointer.vx * 0.25) * falloff * weight;
-            sp.vy += (dy * inv * 2.4 + pointer.vy * 0.25) * falloff * weight;
+            sp.vx += (dx * inv * 2.4 * ptrScale + pointer.vx * ptrScale * 0.25) * falloff * weight;
+            sp.vy += (dy * inv * 2.4 * ptrScale + pointer.vy * ptrScale * 0.25) * falloff * weight;
             sp.rvel += (dx * inv * 0.036 + pointer.vx * 0.0045) * falloff * weight;
             sp.boost = Math.max(sp.boost, falloff * 0.11);
           }
@@ -3103,8 +3473,8 @@
         if (glyphNodes.length) {
           const idx = Math.floor(Math.random() * glyphNodes.length);
           const f = glyphNodes[idx];
-          const fx = f.baseX !== undefined ? f.baseX : f.x;
-          const fy = f.baseY !== undefined ? f.baseY : f.y;
+          const fx = f._sx !== undefined ? f._sx : (f.baseX !== undefined ? f.baseX : f.x);
+          const fy = f._sy !== undefined ? f._sy : (f.baseY !== undefined ? f.baseY : f.y);
           if (Number.isFinite(fx) && Number.isFinite(fy)) {
             return { x: fx + (Math.random() - 0.5) * 24, y: fy - (f.size || 40) * 0.18 };
           }
@@ -3326,7 +3696,11 @@
           for (const ch of measuredChars) {
             const anim = charAnimMap.get(ch.key);
             if (!anim) continue;
-            if (Math.abs(anim.curX - anim.targetX) >= 0.35 || (nowMs - anim.birthTime) < 200) {
+            if (
+              Math.abs(anim.curX - anim.targetX) >= 0.35 ||
+              Math.abs(anim.curY - anim.targetY) >= 0.35 ||
+              (nowMs - anim.birthTime) < 200
+            ) {
               useCharGlide = true;
               break;
             }
@@ -3339,14 +3713,15 @@
           for (const ch of measuredChars) {
             const anim = charAnimMap.get(ch.key);
             const drawX = anim ? anim.curX : ch.x;
+            const drawY = anim ? anim.curY : ch.lineMidY;
             const age = anim ? (nowMs - anim.birthTime) : 500;
-            const popP = Math.min(1, Math.max(0.01, age / 180));
+            const popP = Math.min(1, Math.max(0.01, age / 170));
             const easePop = 1 - Math.pow(1 - popP, 3);
             const scale = 0.84 + 0.16 * easePop;
             targetCtx.save();
             targetCtx.globalAlpha = easePop;
             const cx = drawX + ch.w * 0.5;
-            const cy = ch.lineMidY;
+            const cy = drawY;
             targetCtx.translate(cx, cy);
             targetCtx.scale(scale, scale);
             targetCtx.fillText(ch.ch, -ch.w * 0.5, 0);
@@ -3489,18 +3864,37 @@
         const roseLineColor = getLuminance(state.petalColor) > 0.78 ? state.petalDark : '#fff4f0';
         let needsMoreFrames = false;
 
-        // Smooth horizontal glide interpolation per typed letter
+        // Smooth camera zoom-to-fit + horizontal/vertical letter glide interpolation
         if (!isExport) {
+          const dz = tgTargetZoom - tgCurZoom;
+          if (Math.abs(dz) >= 0.002) {
+            tgCurZoom += dz * 0.24;
+            needsMoreFrames = true;
+          } else {
+            tgCurZoom = tgTargetZoom;
+          }
           for (const anim of charAnimMap.values()) {
             const dx = anim.targetX - anim.curX;
+            const dy = anim.targetY - anim.curY;
             if (Math.abs(dx) >= 0.25) {
-              anim.curX += dx * 0.3;
+              anim.curX += dx * 0.32;
               needsMoreFrames = true;
             } else {
               anim.curX = anim.targetX;
             }
+            if (Math.abs(dy) >= 0.25) {
+              anim.curY += dy * 0.32;
+              needsMoreFrames = true;
+            } else {
+              anim.curY = anim.targetY;
+            }
           }
         }
+
+        const activeZoom = isExport ? tgTargetZoom : tgCurZoom;
+        const invZoom = 1 / Math.max(0.24, activeZoom);
+        const lpX = (pointer.x - tgOriginX) * invZoom;
+        const lpY = (pointer.y - tgOriginY) * invZoom;
 
         // Purge completed wither animations cleanly
         if (!isExport && typeGardenWithering.length) {
@@ -3509,7 +3903,7 @@
 
         const easeOut = u => 1 - Math.pow(1 - Math.max(0, Math.min(1, u)), 3);
 
-        const drawClusterBranches = (cluster, progress, depthFilter, glideDx) => {
+        const drawClusterBranches = (cluster, progress, depthFilter, glideDx, glideDy) => {
           if (!state.showVines || progress <= 0.01) return;
           for (const br of cluster.branches) {
             if (br.depth !== depthFilter) continue;
@@ -3525,14 +3919,14 @@
             const sway = state.swayAnim && !isExport ? Math.sin(t * 1.1 + br.phase) * 2.2 : 0;
             const swayY = state.swayAnim && !isExport ? Math.cos(t * 0.9 + br.phase) * 1.4 : 0;
             const tipRef = pts[pts.length - 1];
-            const spring = stepFlowerSpring(br, tipRef.x + glideDx, tipRef.y, 1.05, isExport);
+            const spring = stepFlowerSpring(br, tipRef.x + glideDx, tipRef.y + glideDy, 1.05, isExport, lpX, lpY, invZoom);
             if (spring.active) needsMoreFrames = true;
 
             const swayPt = (idx, pt) => {
               const weight = idx / (pts.length - 1);
               return {
                 x: pt.x + glideDx + (sway + spring.ox) * weight,
-                y: pt.y + (swayY + spring.oy) * weight
+                y: pt.y + glideDy + (swayY + spring.oy) * weight
               };
             };
 
@@ -3643,22 +4037,25 @@
           }
         };
 
-        const drawClusterRoses = (cluster, progress, depthFilter, glideDx) => {
+        const drawClusterRoses = (cluster, progress, depthFilter, glideDx, glideDy) => {
           if (progress <= 0.32) return;
           const rProg = Math.max(0, Math.min(1, (progress - 0.32) / 0.68));
           const popScale = rProg < 1 ? easeOut(rProg) * (1 + Math.sin(rProg * Math.PI) * 0.1) : 1;
           for (const rose of cluster.roses) {
             if (rose.depth !== depthFilter) continue;
             const rx = rose.x + glideDx;
-            const spring = stepFlowerSpring(rose, rx, rose.y, 1.0, isExport);
+            const ry = rose.y + glideDy;
+            const spring = stepFlowerSpring(rose, rx, ry, 1.0, isExport, lpX, lpY, invZoom);
             if (spring.active) needsMoreFrames = true;
             const pulse = state.swayAnim && !isExport ? (1 + Math.sin(t * 1.2 + rose.phase) * 0.028) : 1;
             const dx = (state.swayAnim && !isExport ? Math.sin(t * 1.05 + rose.phase) * 2.1 : 0) + spring.ox;
             const dy = (state.swayAnim && !isExport ? Math.cos(t * 0.85 + rose.phase) * 1.5 : 0) + spring.oy;
+            rose._sx = tgOriginX + (rx + dx) * activeZoom;
+            rose._sy = tgOriginY + (ry + dy) * activeZoom;
             drawTypeGardenRose(
               targetCtx,
               rx + dx,
-              rose.y + dy,
+              ry + dy,
               rose.size,
               rose.rot + spring.rot,
               state.petalColor,
@@ -3674,29 +4071,49 @@
           const rawP = isExport ? 1 : Math.min(1, Math.max(0, (nowMs - c.birthTime) / c.duration));
           if (!isExport && rawP < 1) needsMoreFrames = true;
           const anim = charAnimMap.get(c.key);
-          const glideDx = (!isExport && anim && c.anchorX !== undefined) ? (anim.curX - c.anchorX) : 0;
-          renderQueue.push({ cluster: c, progress: easeOut(rawP), glideDx });
+          const glideDx = (!isExport && anim && c.originX !== undefined) ? (anim.curX - c.originX) : 0;
+          const glideDy = (!isExport && anim && c.originY !== undefined) ? (anim.curY - c.originY) : 0;
+          renderQueue.push({ cluster: c, progress: easeOut(rawP), glideDx, glideDy });
         }
         if (!isExport) {
           for (const wc of typeGardenWithering) {
             const wP = 1 - Math.min(1, Math.max(0, (nowMs - wc.witherStart) / wc.witherDuration));
             if (wP > 0.01) {
               needsMoreFrames = true;
-              renderQueue.push({ cluster: wc, progress: wP, glideDx: 0 });
+              renderQueue.push({ cluster: wc, progress: wP, glideDx: wc.frozenDx || 0, glideDy: wc.frozenDy || 0 });
             }
           }
         }
 
+        // Render Type Garden scene within smooth camera zoom-to-fit space
+        targetCtx.save();
+        targetCtx.translate(tgOriginX, tgOriginY);
+        targetCtx.scale(activeZoom, activeZoom);
+
         // Depth 1: Behind-text stems, cutout leaves, tendrils, and back roses
-        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'behind', item.glideDx);
-        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'behind', item.glideDx);
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'behind', item.glideDx, item.glideDy);
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'behind', item.glideDx, item.glideDy);
 
         // Depth 2: Upright high-contrast graphic typography
         drawTextLayer(targetCtx, nowMs, isExport);
 
+        // Crisp blinking vertical Canvas caret aligned seamlessly inside zoomed text space
+        if (!isExport && document.activeElement === textInput) {
+          const recentlyEdited = (nowMs - tgLastEditMs) < 550;
+          if (recentlyEdited || Math.floor(nowMs / 520) % 2 === 0) {
+            const caretW = Math.max(2.2, state.fontSize * 0.022);
+            const caretH = tgCaretPos.h || state.fontSize * 1.02;
+            targetCtx.fillStyle = state.textColor;
+            targetCtx.fillRect(tgCaretPos.x + 2, tgCaretPos.y - caretH * 0.45, caretW, caretH * 0.9);
+          }
+          needsMoreFrames = true;
+        }
+
         // Depth 3: Front over-text stems, thorns, leaves, tendrils, and hero roses
-        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'front', item.glideDx);
-        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'front', item.glideDx);
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'front', item.glideDx, item.glideDy);
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'front', item.glideDx, item.glideDy);
+
+        targetCtx.restore();
 
         if (stepAndDrawButterflies(targetCtx, w, h, dt, t, isExport)) {
           needsMoreFrames = true;
@@ -4263,19 +4680,53 @@
           requestRender();
         });
 
-        let typeFrameQueued = false;
+        const refreshCaretInTypeGarden = () => {
+          if (state.textMode === 'typegarden') {
+            tgLastEditMs = performance.now();
+            wrappedLines = layoutTypeGardenPureCanvas();
+            requestRender();
+          }
+        };
+        textInput.addEventListener('keyup', refreshCaretInTypeGarden);
+        textInput.addEventListener('click', refreshCaretInTypeGarden);
+        textInput.addEventListener('focus', refreshCaretInTypeGarden);
+
+        stageEl.addEventListener('click', e => {
+          if (state.textMode === 'typegarden' && !e.target.closest('button, input, select, label, aside')) {
+            textInput.focus();
+          }
+        });
+
+        let burstRelayoutTimer = null;
+        let lastHeavyRelayoutMs = 0;
         textInput.addEventListener('input', () => {
           dismissHintCloud();
           const isAdding = textInput.value.length >= lastTextLength;
           lastTextLength = textInput.value.length;
+          tgLastEditMs = performance.now();
+
+          if (state.textMode === 'typegarden') {
+            // Ultra-fast O(1) incremental canvas update right on keystroke (0ms wait)
+            generateFloralLayout(true);
+            requestRender();
+            return;
+          }
+
           syncTypographyStyles();
-          if (!typeFrameQueued) {
-            typeFrameQueued = true;
-            requestAnimationFrame(() => {
-              typeFrameQueued = false;
-              generateFloralLayout(state.textMode === 'typegarden' ? true : isAdding);
+          const now = performance.now();
+          if (now - lastHeavyRelayoutMs >= 65) {
+            lastHeavyRelayoutMs = now;
+            clearTimeout(burstRelayoutTimer);
+            generateFloralLayout(isAdding);
+            requestRender();
+          } else {
+            // Coalesce held-key bursts so 3D Woven stays 60fps responsive even holding a key down
+            clearTimeout(burstRelayoutTimer);
+            burstRelayoutTimer = setTimeout(() => {
+              lastHeavyRelayoutMs = performance.now();
+              generateFloralLayout(isAdding);
               requestRender();
-            });
+            }, 55);
           }
         });
       }
