@@ -271,13 +271,12 @@
     .control-panel .studio-header {
       position: sticky;
       top: -18px;
-      z-index: 8;
-      margin: -18px -18px -2px;
+      z-index: 12;
+      margin: -18px -18px 0;
       padding: 18px 98px 12px 18px;
       min-height: 58px;
-      background: rgba(255, 255, 255, 0.96);
-      backdrop-filter: blur(16px);
-      border-bottom: 1px solid rgba(31, 27, 36, 0.06);
+      background: #ffffff;
+      border-bottom: 1px solid rgba(31, 27, 36, 0.08);
       display: flex;
       align-items: center;
     }
@@ -455,7 +454,7 @@
 
     .mode-pills {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 6px;
       margin-bottom: 11px;
     }
@@ -903,9 +902,9 @@
       }
       .control-panel .studio-header {
         top: -14px;
-        margin: -14px -14px -2px;
-        padding: 11px 14px 9px;
-        min-height: 44px;
+        margin: -14px -14px 0;
+        padding: 12px 14px 10px;
+        min-height: 48px;
       }
       .stage-hud {
         top: max(10px, env(safe-area-inset-top));
@@ -1212,6 +1211,7 @@
           <button class="mode-btn active" type="button" data-text-mode="woven">3D Woven</button>
           <button class="mode-btn" type="button" data-text-mode="seamless">Full Bloom</button>
           <button class="mode-btn" type="button" data-text-mode="silhouette">Outline</button>
+          <button class="mode-btn" type="button" data-text-mode="typegarden">Type Garden</button>
         </div>
 
         <div class="control-row">
@@ -1315,7 +1315,7 @@
         fontFamily: "'Playfair Display', serif",
         fontSize: 134,
         userSetFontSize: false,
-        textMode: 'woven', // 'woven' | 'seamless' | 'silhouette'
+        textMode: 'woven', // 'woven' | 'seamless' | 'silhouette' | 'typegarden'
         bgColor: '#fdfaf7',
         textColor: '#241c24',
         petalColor: '#e47b97',
@@ -1419,10 +1419,16 @@
       let dpr = 1;
       let spriteBank = null;
       let wrappedLines = [];
+      let measuredChars = [];
       let glyphNodes = [];
       let stems = [];
       let leafPlacements = [];
       let pollenSpecks = [];
+      let typeGardenClusters = [];
+      let typeGardenClusterMap = new Map();
+      let typeGardenWithering = [];
+      let savedPastelPalette = null;
+      let savedTypeGardenPalette = null;
       let rafId = null;
       let lastTextLength = textInput.value.length;
 
@@ -2184,10 +2190,13 @@
 
       // ------------ Mirror Layout & Exact Glyph Pixel Sampling ------------
       function syncTypographyStyles() {
-        const fontSpec = `italic 700 ${state.fontSize}px ${state.fontFamily}`;
+        const isTypeGarden = state.textMode === 'typegarden';
+        const fontStyle = isTypeGarden ? 'normal' : 'italic';
+        const fontSpec = `${fontStyle} 700 ${state.fontSize}px ${state.fontFamily}`;
         [textInput, textMirror].forEach(el => {
           el.style.fontFamily = state.fontFamily;
           el.style.fontSize = `${state.fontSize}px`;
+          el.style.fontStyle = fontStyle;
         });
         textInput.style.height = 'auto';
         const minBoxH = stageW <= 640 ? 96 : 160;
@@ -2202,20 +2211,37 @@
 
         const stageRect = stageEl.getBoundingClientRect();
         const textNode = textMirror.firstChild;
-        if (!textNode || !raw.trim()) return [];
+        if (!textNode || !raw.trim()) {
+          measuredChars = [];
+          return [];
+        }
 
         const range = document.createRange();
         const scrollOffset = textInput.scrollTop || 0;
         const lines = [];
+        const chars = [];
         let curLineStart = 0;
         let curTop = null;
         let curLeft = Infinity;
         let curRight = -Infinity;
         let curBottom = 0;
+        let wordIdx = 0;
+        let charInWord = 0;
+        let inWord = false;
+
+        const closeWord = () => {
+          if (inWord && chars.length) {
+            chars[chars.length - 1].isWordEnd = true;
+            wordIdx += 1;
+          }
+          inWord = false;
+          charInWord = 0;
+        };
 
         for (let i = 0; i < raw.length; i++) {
           const ch = raw[i];
           if (ch === '\n') {
+            closeWord();
             if (curTop !== null) {
               lines.push({
                 text: raw.slice(curLineStart, i),
@@ -2232,12 +2258,38 @@
             continue;
           }
 
+          if (/\s/.test(ch)) {
+            closeWord();
+          }
+
           range.setStart(textNode, i);
           range.setEnd(textNode, i + 1);
           const rects = range.getClientRects();
           if (!rects.length) continue;
           const r = rects[0];
           if (r.width === 0 && r.height === 0) continue;
+
+          if (!/\s/.test(ch)) {
+            const x = r.left - stageRect.left;
+            const y = r.top - stageRect.top - scrollOffset;
+            chars.push({
+              ch,
+              index: i,
+              wordIndex: wordIdx,
+              charInWord,
+              isWordStart: !inWord,
+              isWordEnd: false,
+              key: `${wordIdx}:${charInWord}:${ch}`,
+              x,
+              y,
+              w: r.width,
+              h: r.height,
+              cx: x + r.width / 2,
+              cy: y + r.height / 2
+            });
+            inWord = true;
+            charInWord += 1;
+          }
 
           if (curTop !== null && Math.abs(r.top - curTop) > Math.max(6, state.fontSize * 0.25)) {
             lines.push({
@@ -2260,6 +2312,7 @@
           }
         }
 
+        closeWord();
         if (curTop !== null && curLineStart < raw.length) {
           lines.push({
             text: raw.slice(curLineStart),
@@ -2269,7 +2322,283 @@
             height: curBottom - curTop
           });
         }
+        measuredChars = chars;
         return lines.map(l => ({ ...l, fontSpec }));
+      }
+
+      function sampleCubicBezierPoints(x0, y0, cx1, cy1, cx2, cy2, x1, y1, steps = 26) {
+        const pts = [];
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const mt = 1 - t;
+          const mt2 = mt * mt;
+          const t2 = t * t;
+          const px = mt2 * mt * x0 + 3 * mt2 * t * cx1 + 3 * mt * t2 * cx2 + t2 * t * x1;
+          const py = mt2 * mt * y0 + 3 * mt2 * t * cy1 + 3 * mt * t2 * cy2 + t2 * t * y1;
+          pts.push({ x: px, y: py });
+        }
+        return pts;
+      }
+
+      function generateTypeGardenLayout(preserveBloom, imgData, W, H, scaleMult, densityFactor) {
+        const prevMap = typeGardenClusterMap;
+        const nextMap = new Map();
+        const now = performance.now();
+        const animEnabled = state.bloomOnType;
+
+        if (preserveBloom && animEnabled && state.textMode === 'typegarden') {
+          const aliveKeys = new Set(measuredChars.map(c => c.key));
+          for (const [k, oldCluster] of prevMap.entries()) {
+            if (!aliveKeys.has(k) && typeGardenWithering.length < 18) {
+              typeGardenWithering.push({
+                ...oldCluster,
+                witherStart: now,
+                witherDuration: 360
+              });
+            }
+          }
+        } else {
+          typeGardenWithering = [];
+        }
+
+        const alphaAt = (px, py) => {
+          const ix = Math.round(px);
+          const iy = Math.round(py);
+          if (ix < 0 || iy < 0 || ix >= W || iy >= H) return 0;
+          return imgData[(iy * W + ix) * 4 + 3];
+        };
+
+        const rosePool = [];
+        const minRoseDist = Math.max(44, (84 - densityFactor * 26) * scaleMult);
+        const canPlaceRose = (rx, ry, rSize) => {
+          const dMin = Math.max(minRoseDist * 0.72, rSize * 0.72);
+          for (let i = 0; i < rosePool.length; i++) {
+            const p = rosePool[i];
+            if (Math.hypot(p.x - rx, p.y - ry) < dMin) return false;
+          }
+          return true;
+        };
+
+        const fs = state.fontSize * (state.flowerScale / 100);
+        const singleCharMode = measuredChars.length === 1;
+        const clusters = [];
+
+        for (let ci = 0; ci < measuredChars.length; ci++) {
+          const chObj = measuredChars[ci];
+          const prev = prevMap.get(chObj.key);
+          const birthTime = (preserveBloom && prev)
+            ? prev.birthTime
+            : (animEnabled ? now - Math.min(80, ci * 28) : now - 1000);
+
+          const crand = mulberry32(
+            ((chObj.wordIndex + 1) * 7919) ^
+            ((chObj.charInWord + 1) * 104729) ^
+            (chObj.ch.charCodeAt(0) * 131) ^
+            state.seed
+          );
+
+          // Sample real glyph stroke anchor pixels inside this character's bounds
+          const topPts = [];
+          const lowerPts = [];
+          const midPts = [];
+          const step = Math.max(2, Math.round(state.fontSize * 0.025));
+          const xMin = Math.max(2, Math.floor(chObj.x - 2));
+          const xMax = Math.min(W - 2, Math.ceil(chObj.x + chObj.w + 2));
+          const yMin = Math.max(2, Math.floor(chObj.y - 2));
+          const yMax = Math.min(H - 2, Math.ceil(chObj.y + chObj.h + 2));
+
+          for (let py = yMin; py <= yMax; py += step) {
+            for (let px = xMin; px <= xMax; px += step) {
+              if (alphaAt(px, py) < 85) continue;
+              const relY = (py - chObj.y) / Math.max(1, chObj.h);
+              if (relY < 0.36) topPts.push({ x: px, y: py });
+              else if (relY > 0.64) lowerPts.push({ x: px, y: py });
+              else midPts.push({ x: px, y: py });
+            }
+          }
+
+          const pickAnchor = (arr, fallbackX, fallbackY) => {
+            if (!arr.length) return { x: fallbackX, y: fallbackY };
+            return arr[Math.floor(crand() * arr.length)];
+          };
+
+          const branches = [];
+          const roses = [];
+
+          // Keep stems inside current word bounds ("space cuts")
+          const maxReachRight = chObj.isWordEnd ? fs * 0.24 : chObj.w * 0.72;
+          const maxReachLeft = chObj.isWordStart ? fs * 0.3 : chObj.w * 0.48;
+
+          // 1. Primary sweeping upward stem (crosses in front or behind letter crest)
+          const startAnchor = pickAnchor(
+            midPts.length ? midPts : lowerPts,
+            chObj.x + chObj.w * 0.35,
+            chObj.y + chObj.h * 0.68
+          );
+          const crestAnchor = pickAnchor(
+            topPts,
+            chObj.cx + (crand() - 0.5) * chObj.w * 0.4,
+            chObj.y + chObj.h * 0.22
+          );
+          const upX = crestAnchor.x + (crand() - 0.5) * fs * 0.22;
+          const upY = chObj.y + chObj.h * (0.04 + crand() * 0.14) - fs * (0.08 + crand() * 0.14);
+          const upPts = sampleCubicBezierPoints(
+            startAnchor.x,
+            startAnchor.y,
+            startAnchor.x + (crand() - 0.5) * fs * 0.32,
+            (startAnchor.y + upY) * 0.52,
+            crestAnchor.x + (crand() - 0.5) * fs * 0.28,
+            upY + fs * 0.14,
+            upX,
+            upY,
+            26
+          );
+
+          const upLeaves = [];
+          if (crand() < 0.85) {
+            upLeaves.push({ u: 0.42 + crand() * 0.22, side: crand() < 0.5 ? 1 : -1, size: fs * (0.14 + crand() * 0.06) });
+          }
+          if (crand() < 0.72) {
+            upLeaves.push({ u: 0.68 + crand() * 0.16, side: crand() < 0.5 ? -1 : 1, size: fs * (0.12 + crand() * 0.06) });
+          }
+          const wantCrestRose = singleCharMode || (crand() < (0.48 + densityFactor * 0.28));
+          const crestSize = fs * (0.44 + crand() * 0.22);
+          let upTendril = null;
+          if (wantCrestRose && canPlaceRose(upX, upY, crestSize)) {
+            rosePool.push({ x: upX, y: upY });
+            roses.push({
+              x: upX,
+              y: upY,
+              size: crestSize,
+              rot: (crand() - 0.5) * 0.6,
+              seed: Math.floor(crand() * 10000),
+              depth: (singleCharMode || crand() < 0.68) ? 'front' : 'behind',
+              phase: crand() * Math.PI * 2
+            });
+          } else {
+            upTendril = { turns: 1.6 + crand() * 0.9, radius: fs * (0.06 + crand() * 0.04), dir: crand() < 0.5 ? 1 : -1 };
+          }
+          branches.push({
+            points: upPts,
+            width: Math.max(2.0, fs * 0.028),
+            depth: crand() < 0.55 ? 'front' : 'behind',
+            thorns: [0.24, 0.52, 0.78].filter(() => crand() < 0.8),
+            leaves: upLeaves,
+            tendril: upTendril,
+            phase: crand() * Math.PI * 2
+          });
+
+          // 2. Lower serif / left-or-baseline sweeping spray (guarantees lower leaves/rose feel)
+          if (singleCharMode || chObj.isWordStart || crand() < (0.58 + densityFactor * 0.28)) {
+            const lowStart = pickAnchor(
+              lowerPts.length ? lowerPts : midPts,
+              chObj.x + chObj.w * 0.5,
+              chObj.y + chObj.h * 0.76
+            );
+            const goLeft = singleCharMode || chObj.isWordStart || crand() < 0.52;
+            const spanX = goLeft ? -maxReachLeft * (0.65 + crand() * 0.35) : maxReachRight * (0.55 + crand() * 0.4);
+            const lowEndX = lowStart.x + spanX;
+            const lowEndY = chObj.y + chObj.h * (0.76 + crand() * 0.28);
+            const lowPts = sampleCubicBezierPoints(
+              lowStart.x,
+              lowStart.y,
+              lowStart.x + spanX * 0.35,
+              lowStart.y + fs * (crand() * 0.16),
+              lowEndX - spanX * 0.25,
+              lowEndY - fs * (0.04 + crand() * 0.12),
+              lowEndX,
+              lowEndY,
+              22
+            );
+            const lowLeaves = [
+              { u: 0.38, side: -1, size: fs * (0.14 + crand() * 0.05) },
+              { u: 0.62, side: 1, size: fs * (0.15 + crand() * 0.05) }
+            ];
+            if (singleCharMode || chObj.isWordStart) {
+              lowLeaves.push({ u: 0.84, side: -1, size: fs * 0.13 });
+            }
+
+            const lowerRoseAnchorIdx = Math.floor(lowPts.length * 0.55);
+            const lrp = lowPts[lowerRoseAnchorIdx] || { x: lowEndX, y: lowEndY };
+            const lowRoseSize = fs * (0.28 + crand() * 0.16);
+            if ((singleCharMode || crand() < (0.34 + densityFactor * 0.2)) && canPlaceRose(lrp.x, lrp.y, lowRoseSize)) {
+              rosePool.push({ x: lrp.x, y: lrp.y });
+              roses.push({
+                x: lrp.x,
+                y: lrp.y,
+                size: lowRoseSize,
+                rot: (crand() - 0.5) * 0.7,
+                seed: Math.floor(crand() * 10000),
+                depth: crand() < 0.65 ? 'front' : 'behind',
+                phase: crand() * Math.PI * 2
+              });
+            }
+
+            branches.push({
+              points: lowPts,
+              width: Math.max(1.8, fs * 0.024),
+              depth: crand() < 0.52 ? 'front' : 'behind',
+              thorns: [0.3, 0.7].filter(() => crand() < 0.75),
+              leaves: lowLeaves,
+              tendril: { turns: 1.7, radius: fs * 0.055, dir: goLeft ? -1 : 1 },
+              phase: crand() * Math.PI * 2
+            });
+          }
+
+          // 3. Space-cuts end tendril (terminates each word neatly with an organic right coil)
+          if (chObj.isWordEnd) {
+            const rightStart = {
+              x: chObj.x + chObj.w * 0.78,
+              y: chObj.y + chObj.h * (0.56 + crand() * 0.14)
+            };
+            const endX = chObj.x + chObj.w + fs * (0.14 + crand() * 0.1);
+            const endY = rightStart.y - fs * (0.04 + crand() * 0.1);
+            const cutPts = sampleCubicBezierPoints(
+              rightStart.x,
+              rightStart.y,
+              rightStart.x + fs * 0.1,
+              rightStart.y + fs * 0.12,
+              endX - fs * 0.06,
+              endY + fs * 0.08,
+              endX,
+              endY,
+              18
+            );
+            branches.push({
+              points: cutPts,
+              width: Math.max(1.5, fs * 0.019),
+              depth: 'behind',
+              thorns: [0.48],
+              leaves: crand() < 0.6 ? [{ u: 0.58, side: -1, size: fs * 0.12 }] : [],
+              tendril: { turns: 2.0, radius: fs * 0.06, dir: -1 },
+              phase: crand() * Math.PI * 2
+            });
+          }
+
+          const cluster = {
+            key: chObj.key,
+            birthTime,
+            duration: 620,
+            branches,
+            roses,
+            phase: crand() * Math.PI * 2
+          };
+          clusters.push(cluster);
+          nextMap.set(chObj.key, cluster);
+        }
+
+        typeGardenClusters = clusters;
+        typeGardenClusterMap = nextMap;
+        glyphNodes = clusters.flatMap(c => c.roses);
+        stems = [];
+        leafPlacements = [];
+        pollenSpecks = [];
+
+        const totalRoses = glyphNodes.length;
+        const totalVines = clusters.reduce((sum, c) => sum + c.branches.length, 0);
+        bloomCountLabel.textContent = stageW < 480
+          ? `${totalRoses} roses • ${totalVines} vines`
+          : `${totalRoses} roses • ${totalVines} thorny vines`;
       }
 
       function generateFloralLayout(preserveBloom = true) {
@@ -2277,6 +2606,18 @@
         wrappedLines = measureWrappedLines();
 
         if (!wrappedLines.length) {
+          if (state.textMode === 'typegarden' && preserveBloom && state.bloomOnType && typeGardenClusterMap.size) {
+            const now = performance.now();
+            for (const oldCluster of typeGardenClusterMap.values()) {
+              if (typeGardenWithering.length < 18) {
+                typeGardenWithering.push({ ...oldCluster, witherStart: now, witherDuration: 360 });
+              }
+            }
+          } else {
+            typeGardenWithering = [];
+          }
+          typeGardenClusters = [];
+          typeGardenClusterMap = new Map();
           glyphNodes = [];
           stems = [];
           leafPlacements = [];
@@ -2307,6 +2648,15 @@
         const imgData = maskCtx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
         const W = maskCanvas.width;
         const H = maskCanvas.height;
+
+        const densityFactor = state.density / 100; // 0.25..1.0
+        const fontRatio = Math.max(0.34, state.fontSize / 134);
+        const scaleMult = (state.flowerScale / 100) * fontRatio;
+
+        if (state.textMode === 'typegarden') {
+          generateTypeGardenLayout(preserveBloom, imgData, W, H, scaleMult, densityFactor);
+          return;
+        }
 
         const topCrestPts = [];
         const deepInteriorPts = [];
@@ -2375,10 +2725,6 @@
         shuffle(deepInteriorPts);
         shuffle(interiorPts);
         shuffle(edgePts);
-
-        const densityFactor = state.density / 100; // 0.25..1.0
-        const fontRatio = Math.max(0.34, state.fontSize / 134);
-        const scaleMult = (state.flowerScale / 100) * fontRatio;
 
         const gridCell = 18;
         const makeSpatialPool = () => {
@@ -2649,7 +2995,11 @@
         for (const line of wrappedLines) {
           if (!line.text.trim()) continue;
           targetCtx.font = line.fontSpec;
-          if (state.textMode === 'seamless') {
+          if (state.textMode === 'typegarden') {
+            // Crisp flat poster editorial typography with zero halo or shadow
+            targetCtx.fillStyle = state.textColor;
+            targetCtx.fillText(line.text, line.x, line.midY);
+          } else if (state.textMode === 'seamless') {
             targetCtx.fillStyle = rgba(state.textColor, 0.36);
             targetCtx.fillText(line.text, line.x, line.midY);
           } else if (state.textMode === 'woven') {
@@ -2674,6 +3024,295 @@
         targetCtx.restore();
       }
 
+      function drawTypeGardenLeaf(targetCtx, x, y, angle, length, stemColor, bgColor, scale) {
+        if (scale <= 0.04) return;
+        const len = length * scale;
+        const wid = len * 0.34;
+        targetCtx.save();
+        targetCtx.translate(x, y);
+        targetCtx.rotate(angle);
+        targetCtx.fillStyle = stemColor;
+        targetCtx.beginPath();
+        targetCtx.moveTo(0, 0);
+        targetCtx.bezierCurveTo(len * 0.32, -wid, len * 0.76, -wid * 0.65, len, 0);
+        targetCtx.bezierCurveTo(len * 0.76, wid * 0.65, len * 0.32, wid, 0, 0);
+        targetCtx.closePath();
+        targetCtx.fill();
+
+        // Signature Type Garden negative-space center leaf vein cutout
+        targetCtx.strokeStyle = bgColor;
+        targetCtx.lineWidth = Math.max(1.0, len * 0.07);
+        targetCtx.lineCap = 'round';
+        targetCtx.beginPath();
+        targetCtx.moveTo(len * 0.08, 0);
+        targetCtx.quadraticCurveTo(len * 0.45, -wid * 0.08, len * 0.82, 0);
+        targetCtx.stroke();
+        targetCtx.restore();
+      }
+
+      function drawTypeGardenRose(targetCtx, x, y, size, rot, petalColor, lineColor, seed, scale) {
+        if (scale <= 0.04) return;
+        const rBase = (size * 0.5) * scale;
+        const phase = (seed % 360) * (Math.PI / 180);
+        const steps = 40;
+
+        targetCtx.save();
+        targetCtx.translate(x, y);
+        targetCtx.rotate(rot);
+        targetCtx.scale(1.12, 0.9);
+
+        // Flat solid scalloped organic rose silhouette (no dark outline stroke)
+        targetCtx.fillStyle = petalColor;
+        targetCtx.beginPath();
+        for (let i = 0; i <= steps; i++) {
+          const ang = (i / steps) * Math.PI * 2;
+          const wave =
+            1 +
+            0.095 * Math.sin(ang * 5 + phase) +
+            0.055 * Math.cos(ang * 3 - phase * 0.7) +
+            0.04 * Math.sin(ang * 8 + phase * 1.4);
+          const rx = Math.cos(ang) * rBase * wave;
+          const ry = Math.sin(ang) * rBase * wave;
+          if (i === 0) targetCtx.moveTo(rx, ry);
+          else targetCtx.lineTo(rx, ry);
+        }
+        targetCtx.closePath();
+        targetCtx.fill();
+
+        // Thin delicate interior off-white spiral + cupped petal arcs
+        targetCtx.strokeStyle = lineColor;
+        targetCtx.lineWidth = Math.max(1.1, size * 0.025 * Math.max(0.6, scale));
+        targetCtx.lineCap = 'round';
+        targetCtx.lineJoin = 'round';
+
+        // Centered spiral coil
+        targetCtx.beginPath();
+        const maxTheta = Math.PI * 4.4;
+        const coilSteps = 44;
+        for (let i = 0; i <= coilSteps; i++) {
+          const u = i / coilSteps;
+          const theta = u * maxTheta + phase * 0.25;
+          const cr = rBase * (0.04 + u * 0.46) * (1 + 0.08 * Math.sin(theta * 2));
+          const sx = Math.cos(theta) * cr * 1.1;
+          const sy = -rBase * 0.06 + Math.sin(theta) * cr * 0.82;
+          if (i === 0) targetCtx.moveTo(sx, sy);
+          else targetCtx.lineTo(sx, sy);
+        }
+        targetCtx.stroke();
+
+        // Nested scalloped lower petal folds echoing the silhouette
+        for (let ring = 0; ring < 2; ring++) {
+          const rad = rBase * (0.58 + ring * 0.2);
+          const startA = 0.22 + ring * 0.14;
+          const endA = Math.PI - 0.22 - ring * 0.14;
+          targetCtx.beginPath();
+          const arcSteps = 18;
+          for (let j = 0; j <= arcSteps; j++) {
+            const a = startA + (j / arcSteps) * (endA - startA);
+            const ripple = 1 + 0.08 * Math.sin(j * 1.35 + phase + ring);
+            const px = Math.cos(a) * rad * ripple;
+            const py = Math.sin(a) * rad * ripple;
+            if (j === 0) targetCtx.moveTo(px, py);
+            else targetCtx.lineTo(px, py);
+          }
+          targetCtx.stroke();
+        }
+        targetCtx.restore();
+      }
+
+      function renderTypeGardenScene(targetCtx, w, h, nowMs, t, isExport) {
+        const stemColor = state.veinColor;
+        const roseLineColor = getLuminance(state.petalColor) > 0.78 ? state.petalDark : '#fff4f0';
+        let needsMoreFrames = false;
+
+        // Purge completed wither animations cleanly
+        if (!isExport && typeGardenWithering.length) {
+          typeGardenWithering = typeGardenWithering.filter(c => (nowMs - c.witherStart) < c.witherDuration);
+        }
+
+        const easeOut = u => 1 - Math.pow(1 - Math.max(0, Math.min(1, u)), 3);
+
+        const drawClusterBranches = (cluster, progress, depthFilter) => {
+          if (!state.showVines || progress <= 0.01) return;
+          for (const br of cluster.branches) {
+            if (br.depth !== depthFilter) continue;
+            const pts = br.points;
+            if (pts.length < 2) continue;
+
+            const stemP = Math.min(1, progress / 0.74);
+            const exactIdx = stemP * (pts.length - 1);
+            const maxIdx = Math.floor(exactIdx);
+            const frac = exactIdx - maxIdx;
+            if (maxIdx < 1 && frac < 0.05) continue;
+
+            const sway = state.swayAnim && !isExport ? Math.sin(t * 1.1 + br.phase) * 2.2 : 0;
+            const swayY = state.swayAnim && !isExport ? Math.cos(t * 0.9 + br.phase) * 1.4 : 0;
+
+            const swayPt = (idx, pt) => {
+              const weight = idx / (pts.length - 1);
+              return { x: pt.x + sway * weight, y: pt.y + swayY * weight };
+            };
+
+            targetCtx.save();
+            targetCtx.strokeStyle = stemColor;
+            targetCtx.fillStyle = stemColor;
+            targetCtx.lineCap = 'round';
+            targetCtx.lineJoin = 'round';
+
+            // Progressive tapered vine stroke
+            const drawCount = Math.min(pts.length - 1, maxIdx);
+            for (let i = 0; i < drawCount; i++) {
+              const pA = swayPt(i, pts[i]);
+              const pB = swayPt(i + 1, pts[i + 1]);
+              const taper = 1 - (i / (pts.length - 1)) * 0.56;
+              targetCtx.lineWidth = Math.max(1.1, br.width * taper);
+              targetCtx.beginPath();
+              targetCtx.moveTo(pA.x, pA.y);
+              targetCtx.lineTo(pB.x, pB.y);
+              targetCtx.stroke();
+            }
+
+            let tipPt = swayPt(drawCount, pts[drawCount]);
+            let prevTipPt = drawCount > 0 ? swayPt(drawCount - 1, pts[drawCount - 1]) : tipPt;
+            if (maxIdx < pts.length - 1 && frac > 0.02) {
+              const cur = swayPt(maxIdx, pts[maxIdx]);
+              const nxt = swayPt(maxIdx + 1, pts[maxIdx + 1]);
+              const ix = cur.x + (nxt.x - cur.x) * frac;
+              const iy = cur.y + (nxt.y - cur.y) * frac;
+              targetCtx.lineWidth = Math.max(1.1, br.width * (1 - (maxIdx / (pts.length - 1)) * 0.56));
+              targetCtx.beginPath();
+              targetCtx.moveTo(cur.x, cur.y);
+              targetCtx.lineTo(ix, iy);
+              targetCtx.stroke();
+              prevTipPt = cur;
+              tipPt = { x: ix, y: iy };
+            }
+
+            // Sharp triangular thorns along grown portion
+            for (let ti = 0; ti < br.thorns.length; ti++) {
+              const u = br.thorns[ti];
+              if (stemP < u) continue;
+              const growT = Math.min(1, (stemP - u) / 0.14);
+              const idx = Math.min(pts.length - 2, Math.floor(u * (pts.length - 1)));
+              const pA = swayPt(idx, pts[idx]);
+              const pB = swayPt(idx + 1, pts[idx + 1]);
+              const ang = Math.atan2(pB.y - pA.y, pB.x - pA.x);
+              const side = ti % 2 === 0 ? 1 : -1;
+              const thornLen = br.width * 2.5 * growT;
+              const nx = Math.cos(ang + side * 1.12) * thornLen;
+              const ny = Math.sin(ang + side * 1.12) * thornLen;
+              targetCtx.beginPath();
+              targetCtx.moveTo(pA.x - Math.cos(ang) * br.width * 0.5, pA.y - Math.sin(ang) * br.width * 0.5);
+              targetCtx.lineTo(pA.x + nx, pA.y + ny);
+              targetCtx.lineTo(pA.x + Math.cos(ang) * br.width * 0.7, pA.y + Math.sin(ang) * br.width * 0.7);
+              targetCtx.closePath();
+              targetCtx.fill();
+            }
+
+            // Almond cutout leaves sprouting smoothly off the stem
+            for (const lf of br.leaves) {
+              if (stemP < lf.u) continue;
+              const lGrow = easeOut(Math.min(1, (stemP - lf.u) / 0.25));
+              const idx = Math.min(pts.length - 2, Math.floor(lf.u * (pts.length - 1)));
+              const pA = swayPt(idx, pts[idx]);
+              const pB = swayPt(idx + 1, pts[idx + 1]);
+              const stemAng = Math.atan2(pB.y - pA.y, pB.x - pA.x);
+              const lSway = state.swayAnim && !isExport ? Math.sin(t * 1.3 + br.phase) * 0.08 : 0;
+              drawTypeGardenLeaf(
+                targetCtx,
+                pA.x,
+                pA.y,
+                stemAng + lf.side * 0.78 + lSway,
+                lf.size,
+                stemColor,
+                state.bgColor,
+                lGrow
+              );
+            }
+
+            // Coiled curly tendril unrolling cleanly at branch tips
+            if (br.tendril && stemP > 0.72) {
+              const tProg = easeOut((stemP - 0.72) / 0.28);
+              const lastPt = swayPt(pts.length - 1, pts[pts.length - 1]);
+              const prevPt = swayPt(pts.length - 2, pts[pts.length - 2]);
+              const baseAng = Math.atan2(lastPt.y - prevPt.y, lastPt.x - prevPt.x);
+              const maxAngle = br.tendril.turns * Math.PI * 2 * tProg;
+              const maxR = br.tendril.radius;
+              const cx = lastPt.x + Math.cos(baseAng + br.tendril.dir * Math.PI * 0.5) * maxR;
+              const cy = lastPt.y + Math.sin(baseAng + br.tendril.dir * Math.PI * 0.5) * maxR;
+              const startA = baseAng - br.tendril.dir * Math.PI * 0.5;
+              const curlSteps = Math.max(8, Math.round(28 * tProg));
+              targetCtx.lineWidth = Math.max(1.1, br.width * 0.45);
+              targetCtx.beginPath();
+              for (let k = 0; k <= curlSteps; k++) {
+                const u = k / Math.max(1, curlSteps);
+                const a = startA + br.tendril.dir * maxAngle * u;
+                const rad = maxR * (1 - u * 0.82);
+                const px = cx + Math.cos(a) * rad;
+                const py = cy + Math.sin(a) * rad;
+                if (k === 0) targetCtx.moveTo(lastPt.x, lastPt.y);
+                else targetCtx.lineTo(px, py);
+              }
+              targetCtx.stroke();
+            }
+
+            targetCtx.restore();
+          }
+        };
+
+        const drawClusterRoses = (cluster, progress, depthFilter) => {
+          if (progress <= 0.32) return;
+          const rProg = Math.max(0, Math.min(1, (progress - 0.32) / 0.68));
+          const popScale = rProg < 1 ? easeOut(rProg) * (1 + Math.sin(rProg * Math.PI) * 0.1) : 1;
+          for (const rose of cluster.roses) {
+            if (rose.depth !== depthFilter) continue;
+            const pulse = state.swayAnim && !isExport ? (1 + Math.sin(t * 1.2 + rose.phase) * 0.028) : 1;
+            const dx = state.swayAnim && !isExport ? Math.sin(t * 1.05 + rose.phase) * 2.1 : 0;
+            const dy = state.swayAnim && !isExport ? Math.cos(t * 0.85 + rose.phase) * 1.5 : 0;
+            drawTypeGardenRose(
+              targetCtx,
+              rose.x + dx,
+              rose.y + dy,
+              rose.size,
+              rose.rot,
+              state.petalColor,
+              roseLineColor,
+              rose.seed,
+              popScale * pulse
+            );
+          }
+        };
+
+        const renderQueue = [];
+        for (const c of typeGardenClusters) {
+          const rawP = isExport ? 1 : Math.min(1, Math.max(0, (nowMs - c.birthTime) / c.duration));
+          if (!isExport && rawP < 1) needsMoreFrames = true;
+          renderQueue.push({ cluster: c, progress: easeOut(rawP) });
+        }
+        if (!isExport) {
+          for (const wc of typeGardenWithering) {
+            const wP = 1 - Math.min(1, Math.max(0, (nowMs - wc.witherStart) / wc.witherDuration));
+            if (wP > 0.01) {
+              needsMoreFrames = true;
+              renderQueue.push({ cluster: wc, progress: wP });
+            }
+          }
+        }
+
+        // Depth 1: Behind-text stems, cutout leaves, tendrils, and back roses
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'behind');
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'behind');
+
+        // Depth 2: Upright high-contrast graphic typography
+        drawTextLayer(targetCtx);
+
+        // Depth 3: Front over-text stems, thorns, leaves, tendrils, and hero roses
+        for (const item of renderQueue) drawClusterBranches(item.cluster, item.progress, 'front');
+        for (const item of renderQueue) drawClusterRoses(item.cluster, item.progress, 'front');
+
+        return needsMoreFrames;
+      }
+
       function renderScene(targetCtx, w, h, t, isExport = false) {
         if (isExport) {
           targetCtx.fillStyle = state.bgColor;
@@ -2683,6 +3322,10 @@
         }
 
         if (!spriteBank) rebuildSpriteBank();
+
+        if (state.textMode === 'typegarden') {
+          return renderTypeGardenScene(targetCtx, w, h, performance.now(), t, isExport);
+        }
 
         const drawStemsLayer = (depthFilter) => {
           if (!state.showVines || !stems.length) return;
@@ -2967,8 +3610,65 @@
         } else if (bgLum >= 0.44 && inkLum > 0.58) {
           state.textColor = '#241c24';
         }
+        if (state.textMode === 'typegarden') {
+          const curVein = state.veinColor.toLowerCase();
+          if (curVein === '#1645ff' || curVein === '#0a2596') {
+            state.veinColor = bgLum < 0.44 ? '#1645ff' : '#0a2596';
+          }
+        }
         applyThemeVariables();
         syncPanelControlsFromState();
+        requestRender();
+      }
+
+      function switchTextMode(newMode) {
+        const prevMode = state.textMode;
+        if (prevMode === newMode) return;
+
+        if (newMode === 'typegarden') {
+          savedPastelPalette = {
+            bgColor: state.bgColor,
+            textColor: state.textColor,
+            petalColor: state.petalColor,
+            petalDark: state.petalDark,
+            veinColor: state.veinColor,
+            stamenColor: state.stamenColor
+          };
+          if (savedTypeGardenPalette) {
+            Object.assign(state, savedTypeGardenPalette);
+          } else {
+            Object.assign(state, {
+              bgColor: '#000000',
+              textColor: '#ffffff',
+              petalColor: '#ff2408',
+              petalDark: '#a80d00',
+              veinColor: '#1645ff',
+              stamenColor: '#ffe8d6'
+            });
+          }
+          state.textMode = newMode;
+        } else {
+          if (prevMode === 'typegarden') {
+            savedTypeGardenPalette = {
+              bgColor: state.bgColor,
+              textColor: state.textColor,
+              petalColor: state.petalColor,
+              petalDark: state.petalDark,
+              veinColor: state.veinColor,
+              stamenColor: state.stamenColor
+            };
+            if (savedPastelPalette) {
+              Object.assign(state, savedPastelPalette);
+            }
+          }
+          state.textMode = newMode;
+          typeGardenWithering = [];
+        }
+
+        applyThemeVariables();
+        syncPanelControlsFromState();
+        rebuildSpriteBank();
+        generateFloralLayout(false);
         requestRender();
       }
 
@@ -3015,10 +3715,7 @@
 
         document.querySelectorAll('.mode-btn').forEach(btn => {
           btn.addEventListener('click', () => {
-            state.textMode = btn.dataset.textMode;
-            syncPanelControlsFromState();
-            generateFloralLayout(true);
-            requestRender();
+            switchTextMode(btn.dataset.textMode);
           });
         });
 
@@ -3142,7 +3839,7 @@
           syncTypographyStyles();
           clearTimeout(inputDebounce);
           inputDebounce = setTimeout(() => {
-            generateFloralLayout(isAdding);
+            generateFloralLayout(state.textMode === 'typegarden' ? true : isAdding);
             requestRender();
           }, 45);
         });
